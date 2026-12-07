@@ -6,10 +6,12 @@ from moto import mock_aws
 
 from tickets.domain import Priority, Ticket
 from tickets.repository import (
+    OPEN_SHARDS,
     ConcurrentModificationError,
     DuplicateTicketError,
     DynamoDbTicketRepository,
     InMemoryTicketRepository,
+    open_shard,
     ticket_key,
 )
 
@@ -39,6 +41,18 @@ def dynamodb_table():
             AttributeDefinitions=[
                 {"AttributeName": "pk", "AttributeType": "S"},
                 {"AttributeName": "sk", "AttributeType": "S"},
+                {"AttributeName": "gsi1pk", "AttributeType": "S"},
+                {"AttributeName": "gsi1sk", "AttributeType": "S"},
+            ],
+            GlobalSecondaryIndexes=[
+                {
+                    "IndexName": "gsi1",
+                    "KeySchema": [
+                        {"AttributeName": "gsi1pk", "KeyType": "HASH"},
+                        {"AttributeName": "gsi1sk", "KeyType": "RANGE"},
+                    ],
+                    "Projection": {"ProjectionType": "ALL"},
+                }
             ],
             BillingMode="PAY_PER_REQUEST",
         )
@@ -174,3 +188,123 @@ def test_mudanca_sem_historico_novo_nao_grava(repository):
     repository.add(ticket)
     with pytest.raises(ValueError):
         repository.update_priority(ticket, expected_priority=Priority.CRITICA)
+
+
+# --- Listagem de chamados abertos (GSI esparso gsi1, ADR 0005) ----------------------------
+
+T0 = datetime(2026, 1, 10, 9, 0, tzinfo=UTC)
+
+
+def ticket_n(n, priority, opened_at=T0):
+    return Ticket.open(
+        ticket_id=f"00000000-0000-4000-8000-{n:012d}",
+        title=f"Chamado {n}",
+        description="Descrição",
+        priority=priority,
+        opened_at=opened_at,
+    )
+
+
+def test_shard_e_deterministico_e_espalha_os_chamados():
+    ids = [f"00000000-0000-4000-8000-{n:012d}" for n in range(40)]
+    shards = [open_shard(i) for i in ids]
+    assert all(0 <= s < OPEN_SHARDS for s in shards)
+    assert shards == [open_shard(i) for i in ids]
+    assert len(set(shards)) == OPEN_SHARDS
+
+
+def test_abertura_grava_chaves_do_indice_esparso(dynamodb_table):
+    ticket = make_ticket()
+    DynamoDbTicketRepository(dynamodb_table).add(ticket)
+    item = dynamodb_table.get_item(Key=ticket_key(ticket.id))["Item"]
+    assert item["gsi1pk"] == f"STATUS#aberto#{open_shard(ticket.id)}"
+    assert item["gsi1sk"] == item["slaDueAt"] == "2026-01-10T13:00:00.000Z"
+
+
+def test_lista_abertos_do_prazo_mais_proximo_ao_mais_distante(repository):
+    baixa, critica, media, alta = (
+        ticket_n(1, Priority.BAIXA),
+        ticket_n(2, Priority.CRITICA),
+        ticket_n(3, Priority.MEDIA),
+        ticket_n(4, Priority.ALTA),
+    )
+    for ticket in (baixa, critica, media, alta):
+        repository.add(ticket)
+
+    assert repository.list_open() == [critica, alta, media, baixa]
+
+
+def test_empate_no_prazo_ordena_pelo_id(repository):
+    tickets = [ticket_n(n, Priority.ALTA) for n in (7, 3, 5, 1)]
+    for ticket in tickets:
+        repository.add(ticket)
+    assert [t.id for t in repository.list_open()] == sorted(t.id for t in tickets)
+
+
+def test_filtra_por_prioridade(repository):
+    for n, priority in enumerate([Priority.ALTA, Priority.BAIXA, Priority.ALTA, Priority.MEDIA]):
+        repository.add(ticket_n(n, priority, opened_at=T0 + timedelta(minutes=n)))
+
+    listed = repository.list_open(priority=Priority.ALTA)
+
+    assert [t.id for t in listed] == [ticket_n(0, Priority.ALTA).id, ticket_n(2, Priority.ALTA).id]
+
+
+def test_respeita_o_limite_mantendo_os_mais_urgentes(repository):
+    for n in range(5):
+        repository.add(ticket_n(n, Priority.MEDIA, opened_at=T0 + timedelta(hours=5 - n)))
+    listed = repository.list_open(limit=2)
+    assert [t.id for t in listed] == [
+        ticket_n(4, Priority.MEDIA).id,
+        ticket_n(3, Priority.MEDIA).id,
+    ]
+
+
+def test_limite_com_filtro_pagina_alem_dos_itens_descartados(repository):
+    # Muitos chamados "baixa" com prazo anterior aos "critica": um Query com Limit + filtro
+    # devolveria página vazia; o repositório precisa continuar paginando.
+    for n in range(30):
+        repository.add(ticket_n(n, Priority.BAIXA))
+    later = T0 + timedelta(days=10)
+    criticos = [ticket_n(100 + n, Priority.CRITICA, opened_at=later) for n in range(3)]
+    for ticket in criticos:
+        repository.add(ticket)
+
+    assert repository.list_open(priority=Priority.CRITICA, limit=2) == criticos[:2]
+
+
+def test_lista_vazia(repository):
+    assert repository.list_open() == []
+
+
+def test_mudanca_de_prioridade_reordena_a_listagem(repository):
+    first, second = ticket_n(1, Priority.ALTA), ticket_n(2, Priority.BAIXA)
+    repository.add(first)
+    repository.add(second)
+    promoted = second.change_priority(Priority.CRITICA, changed_at=CHANGED_AT)
+
+    repository.update_priority(promoted, expected_priority=Priority.BAIXA)
+
+    assert [t.id for t in repository.list_open()] == [second.id, first.id]
+
+
+def test_mudanca_de_prioridade_atualiza_gsi1sk(dynamodb_table):
+    ticket = make_ticket()
+    repository = DynamoDbTicketRepository(dynamodb_table)
+    repository.add(ticket)
+    changed = ticket.change_priority(Priority.BAIXA, changed_at=CHANGED_AT)
+
+    repository.update_priority(changed, expected_priority=Priority.CRITICA)
+
+    item = dynamodb_table.get_item(Key=ticket_key(ticket.id))["Item"]
+    assert item["gsi1sk"] == item["slaDueAt"] == "2026-01-13T09:00:00.000Z"
+
+
+def test_listagem_usa_query_no_indice_e_nunca_scan(dynamodb_table):
+    DynamoDbTicketRepository(dynamodb_table).add(make_ticket())
+    spy = _SpyTable(dynamodb_table)
+
+    DynamoDbTicketRepository(spy).list_open()
+
+    assert set(spy.calls) == {"query"}
+    assert spy.calls.count("query") == OPEN_SHARDS
