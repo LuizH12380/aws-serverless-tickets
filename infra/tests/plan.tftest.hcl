@@ -58,6 +58,16 @@ run "menor_privilegio_por_funcao" {
   }
 
   assert {
+    condition     = jsondecode(aws_iam_role_policy.lambda["change_priority"].policy).Statement[0].Action == ["dynamodb:GetItem", "dynamodb:UpdateItem"]
+    error_message = "A Lambda de mudança de prioridade deve ter só dynamodb:GetItem e dynamodb:UpdateItem."
+  }
+
+  assert {
+    condition     = jsondecode(aws_iam_role_policy.lambda["change_priority"].policy).Statement[0].Resource == [aws_dynamodb_table.tickets.arn]
+    error_message = "A mudança de prioridade só pode atuar na tabela de chamados."
+  }
+
+  assert {
     condition = alltrue(flatten([
       for p in aws_iam_role_policy.lambda : [
         for s in jsondecode(p.policy).Statement : [
@@ -108,6 +118,25 @@ run "lambdas_python_com_tabela_no_ambiente" {
   assert {
     condition     = aws_lambda_function.this["create"].handler == "tickets.handlers.create_ticket" && aws_lambda_function.this["get"].handler == "tickets.handlers.get_ticket"
     error_message = "Handlers incorretos."
+  }
+
+  assert {
+    condition     = aws_lambda_function.this["change_priority"].handler == "tickets.handlers.change_ticket_priority" && aws_lambda_function.this["change_priority"].function_name == "aws-serverless-tickets-test-change-ticket-priority"
+    error_message = "Lambda de mudança de prioridade com handler ou nome incorreto."
+  }
+}
+
+run "rota_patch_de_prioridade" {
+  command = plan
+
+  assert {
+    condition     = aws_api_gateway_resource.priority.path_part == "priority"
+    error_message = "Deve existir o recurso /tickets/{id}/priority."
+  }
+
+  assert {
+    condition     = aws_api_gateway_method.this["change_priority"].http_method == "PATCH"
+    error_message = "A mudança de prioridade deve ser um PATCH."
   }
 }
 
