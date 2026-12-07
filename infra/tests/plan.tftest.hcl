@@ -68,6 +68,16 @@ run "menor_privilegio_por_funcao" {
   }
 
   assert {
+    condition     = jsondecode(aws_iam_role_policy.lambda["list"].policy).Statement[0].Action == ["dynamodb:Query"]
+    error_message = "A Lambda de listagem deve ter só dynamodb:Query."
+  }
+
+  assert {
+    condition     = jsondecode(aws_iam_role_policy.lambda["list"].policy).Statement[0].Resource == ["${aws_dynamodb_table.tickets.arn}/index/gsi1"]
+    error_message = "A listagem só pode consultar o índice gsi1 (nem a tabela base)."
+  }
+
+  assert {
     condition = alltrue(flatten([
       for p in aws_iam_role_policy.lambda : [
         for s in jsondecode(p.policy).Statement : [
@@ -95,6 +105,32 @@ run "tabela_segue_adr_0003" {
   assert {
     condition     = aws_dynamodb_table.tickets.billing_mode == "PAY_PER_REQUEST"
     error_message = "A tabela deve ser on-demand."
+  }
+}
+
+run "gsi_esparso_segue_adr_0005" {
+  command = plan
+
+  assert {
+    condition = anytrue([
+      for g in aws_dynamodb_table.tickets.global_secondary_index :
+      g.name == "gsi1" && g.hash_key == "gsi1pk" && g.range_key == "gsi1sk" && g.projection_type == "ALL"
+    ])
+    error_message = "A tabela deve ter o GSI gsi1 (gsi1pk/gsi1sk, projeção ALL)."
+  }
+}
+
+run "rota_get_de_listagem" {
+  command = plan
+
+  assert {
+    condition     = aws_api_gateway_method.this["list"].http_method == "GET" && aws_lambda_function.this["list"].handler == "tickets.handlers.list_tickets"
+    error_message = "GET /tickets deve apontar para tickets.handlers.list_tickets."
+  }
+
+  assert {
+    condition     = aws_lambda_function.this["list"].function_name == "aws-serverless-tickets-test-list-tickets"
+    error_message = "Nome da Lambda de listagem incorreto."
   }
 }
 
