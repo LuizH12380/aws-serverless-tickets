@@ -36,9 +36,7 @@ resource "aws_dynamodb_table" "tickets" {
     enabled = !var.use_localstack
   }
 
-  server_side_encryption {
-    enabled = true
-  }
+  # Criptografia em repouso: padrão do DynamoDB com chave de propriedade da AWS (sem custo de KMS).
 }
 
 # --- Pacote da Lambda (só o código: boto3 já vem no runtime) -------------------------------
