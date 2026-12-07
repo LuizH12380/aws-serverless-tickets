@@ -133,7 +133,9 @@ class TestCreateTicket:
             def add(self, ticket):
                 raise RuntimeError("segredo interno")
 
-        create = handlers.make_create_handler(BrokenRepo(), clock=lambda: NOW, new_id=lambda: NEW_ID)
+        create = handlers.make_create_handler(
+            BrokenRepo(), clock=lambda: NOW, new_id=lambda: NEW_ID
+        )
         response = create(post_event(VALID), None)
         assert response["statusCode"] == 500
         assert body_of(response) == {"error": "internal_error", "message": "erro interno"}
