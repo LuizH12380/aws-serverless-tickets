@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Vulnerabilidade de segurança
+    url: https://github.com/LuizH12380/aws-serverless-tickets/security/advisories/new
+    about: Relate problemas de segurança de forma privada (veja SECURITY.md).
