@@ -16,8 +16,12 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
-from tickets.domain import Priority, Ticket, ValidationError
-from tickets.repository import DynamoDbTicketRepository, TicketRepository
+from tickets.domain import HistoryLimitError, Priority, Ticket, ValidationError
+from tickets.repository import (
+    ConcurrentModificationError,
+    DynamoDbTicketRepository,
+    TicketRepository,
+)
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
@@ -107,6 +111,46 @@ def make_get_handler(repository: TicketRepository) -> Handler:
     return handler
 
 
+def make_change_priority_handler(repository: TicketRepository, *, clock: Clock) -> Handler:
+    """PATCH /tickets/{id}/priority — ADR 0004 (histórico no item, concorrência otimista)."""
+
+    def handler(event: Event, _context: Any) -> Response:
+        ticket_id = (event.get("pathParameters") or {}).get("id") or ""
+        not_found = _error(404, "not_found", f"chamado {ticket_id!r} não encontrado")
+        if not _is_uuid(ticket_id):
+            return not_found
+        try:
+            data = _parse_body(event)
+            new_priority = Priority.parse(data.get("priority"))
+            current = repository.get(ticket_id)
+            if current is None:
+                return not_found
+            changed = current.change_priority(
+                new_priority, changed_at=clock(), reason=data.get("reason")
+            )
+            if changed is current:
+                return _response(200, current.to_dict())
+            repository.update_priority(changed, expected_priority=current.priority)
+        except ValidationError as exc:
+            return _error(400, "validation_error", str(exc))
+        except HistoryLimitError as exc:
+            return _error(409, "conflict", str(exc))
+        except ConcurrentModificationError:
+            return _error(409, "conflict", "chamado alterado por outra requisição; tente de novo")
+        except Exception:
+            logger.exception("falha ao mudar prioridade")
+            return _error(500, "internal_error", "erro interno")
+        logger.info(
+            "prioridade alterada id=%s %s->%s",
+            changed.id,
+            current.priority.value,
+            changed.priority.value,
+        )
+        return _response(200, changed.to_dict())
+
+    return handler
+
+
 # --- Composition root (executado uma vez por ambiente de execução da Lambda) ---------------
 
 _handlers: dict[str, Handler] = {}
@@ -126,6 +170,7 @@ def _build() -> dict[str, Handler]:
             repository, clock=_system_clock, new_id=lambda: str(uuid.uuid4())
         ),
         "get": make_get_handler(repository),
+        "change_priority": make_change_priority_handler(repository, clock=_system_clock),
     }
 
 
@@ -146,3 +191,7 @@ def create_ticket(event: Event, context: Any) -> Response:
 
 def get_ticket(event: Event, context: Any) -> Response:
     return _handler("get")(event, context)
+
+
+def change_ticket_priority(event: Event, context: Any) -> Response:
+    return _handler("change_priority")(event, context)
