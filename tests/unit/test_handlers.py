@@ -7,7 +7,8 @@ import pytest
 from moto import mock_aws
 
 from tickets import handlers
-from tickets.repository import InMemoryTicketRepository
+from tickets.domain import MAX_PRIORITY_CHANGES, Priority
+from tickets.repository import ConcurrentModificationError, InMemoryTicketRepository
 
 NOW = datetime(2026, 1, 10, 9, 0, tzinfo=UTC)
 NEW_ID = "5f0c6d1e-8a51-4c43-9d55-1b2f3c4d5e6f"
@@ -36,6 +37,18 @@ def get_event(ticket_id):
         "httpMethod": "GET",
         "pathParameters": {"id": ticket_id},
         "body": None,
+        "isBase64Encoded": False,
+    }
+
+
+def patch_event(ticket_id, body, *, raw=False):
+    return {
+        "resource": "/tickets/{id}/priority",
+        "path": f"/tickets/{ticket_id}/priority",
+        "httpMethod": "PATCH",
+        "headers": {"content-type": "application/json"},
+        "pathParameters": {"id": ticket_id},
+        "body": body if raw else json.dumps(body),
         "isBase64Encoded": False,
     }
 
@@ -81,6 +94,7 @@ class TestCreateTicket:
             "status": "aberto",
             "openedAt": "2026-01-10T09:00:00.000Z",
             "slaDueAt": "2026-01-10T17:00:00.000Z",
+            "priorityHistory": [],
         }
         assert NEW_ID in repo.items
 
@@ -161,6 +175,140 @@ class TestGetTicket:
         assert response["statusCode"] == 404
 
 
+LATER = datetime(2026, 1, 10, 10, 30, tzinfo=UTC)
+
+
+class TestChangePriority:
+    @pytest.fixture
+    def change(self, repo):
+        return handlers.make_change_priority_handler(repo, clock=lambda: LATER)
+
+    @pytest.fixture
+    def ticket_id(self, create):
+        create(post_event(VALID), None)  # prioridade "alta", aberto às 9h
+        return NEW_ID
+
+    def test_muda_prioridade_recalcula_prazo_e_registra_historico(self, change, get, ticket_id):
+        response = change(
+            patch_event(ticket_id, {"priority": "crítica", "reason": "Afeta o andar todo"}), None
+        )
+
+        assert response["statusCode"] == 200
+        body = body_of(response)
+        assert body["priority"] == "critica"
+        assert body["openedAt"] == "2026-01-10T09:00:00.000Z"
+        assert body["slaDueAt"] == "2026-01-10T13:00:00.000Z"
+        assert body["priorityHistory"] == [
+            {
+                "from": "alta",
+                "to": "critica",
+                "changedAt": "2026-01-10T10:30:00.000Z",
+                "reason": "Afeta o andar todo",
+            }
+        ]
+        assert body_of(get(get_event(ticket_id), None)) == body
+
+    def test_motivo_e_opcional(self, change, ticket_id):
+        response = change(patch_event(ticket_id, {"priority": "baixa"}), None)
+        assert response["statusCode"] == 200
+        assert body_of(response)["priorityHistory"][0]["reason"] is None
+        assert body_of(response)["slaDueAt"] == "2026-01-13T09:00:00.000Z"
+
+    def test_mesma_prioridade_e_idempotente_e_nao_grava(self, repo, ticket_id):
+        class SpyRepo:
+            updates = 0
+
+            def get(self, ticket_id):
+                return repo.get(ticket_id)
+
+            def update_priority(self, ticket, *, expected_priority):
+                SpyRepo.updates += 1
+
+        change = handlers.make_change_priority_handler(SpyRepo(), clock=lambda: LATER)
+        response = change(patch_event(ticket_id, {"priority": "Alta"}), None)
+
+        assert response["statusCode"] == 200
+        assert body_of(response)["priorityHistory"] == []
+        assert SpyRepo.updates == 0
+
+    @pytest.mark.parametrize(
+        ("body", "raw"),
+        [
+            ({"priority": "urgentissima"}, False),
+            ({}, False),
+            ({"priority": "baixa", "reason": "x" * 501}, False),
+            ({"priority": "baixa", "reason": 42}, False),
+            (["baixa"], False),
+            ('{"priority":', True),
+            (None, True),
+        ],
+        ids=[
+            "prioridade-desconhecida",
+            "sem-prioridade",
+            "motivo-longo",
+            "motivo-nao-texto",
+            "corpo-nao-objeto",
+            "json-malformado",
+            "sem-corpo",
+        ],
+    )
+    def test_entrada_invalida_responde_400_sem_alterar(self, change, repo, ticket_id, body, raw):
+        before = repo.get(ticket_id)
+        response = change(patch_event(ticket_id, body, raw=raw), None)
+
+        assert response["statusCode"] == 400
+        assert body_of(response)["error"] == "validation_error"
+        assert repo.get(ticket_id) == before
+
+    @pytest.mark.parametrize("ticket_id", [MISSING_ID, "nao-e-uuid", ""])
+    def test_chamado_inexistente_ou_id_invalido_responde_404(self, change, ticket_id):
+        response = change(patch_event(ticket_id, {"priority": "alta"}), None)
+        assert response["statusCode"] == 404
+        assert body_of(response)["error"] == "not_found"
+
+    def test_sem_path_parameters_responde_404(self, change):
+        event = {**patch_event(MISSING_ID, {"priority": "alta"}), "pathParameters": None}
+        assert change(event, None)["statusCode"] == 404
+
+    def test_alteracao_concorrente_responde_409(self, repo, ticket_id):
+        class RacingRepo:
+            def get(self, ticket_id):
+                return repo.get(ticket_id)
+
+            def update_priority(self, ticket, *, expected_priority):
+                raise ConcurrentModificationError(ticket.id)
+
+        change = handlers.make_change_priority_handler(RacingRepo(), clock=lambda: LATER)
+        response = change(patch_event(ticket_id, {"priority": "baixa"}), None)
+
+        assert response["statusCode"] == 409
+        assert body_of(response)["error"] == "conflict"
+
+    def test_limite_de_mudancas_responde_409(self, change, repo, ticket_id):
+        cycle = ["baixa", "alta"]
+        for i in range(MAX_PRIORITY_CHANGES):
+            assert (
+                change(patch_event(ticket_id, {"priority": cycle[i % 2]}), None)["statusCode"]
+                == 200
+            )
+
+        response = change(patch_event(ticket_id, {"priority": "critica"}), None)
+
+        assert response["statusCode"] == 409
+        assert body_of(response)["error"] == "conflict"
+        assert repo.get(ticket_id).priority is Priority.ALTA
+
+    def test_falha_inesperada_responde_500_sem_vazar_detalhes(self, ticket_id):
+        class BrokenRepo:
+            def get(self, ticket_id):
+                raise RuntimeError("segredo interno")
+
+        change = handlers.make_change_priority_handler(BrokenRepo(), clock=lambda: LATER)
+        response = change(patch_event(ticket_id, {"priority": "baixa"}), None)
+        assert response["statusCode"] == 500
+        assert body_of(response) == {"error": "internal_error", "message": "erro interno"}
+
+
 class TestLambdaEntrypoints:
     """Os handlers exportados montam o repositório real a partir de TABLE_NAME."""
 
@@ -192,3 +340,15 @@ class TestLambdaEntrypoints:
         fetched = handlers.get_ticket(get_event(ticket_id), None)
         assert fetched["statusCode"] == 200
         assert json.loads(fetched["body"])["title"] == VALID["title"]
+
+    def test_muda_prioridade_pelo_dynamodb(self, table_env):
+        ticket_id = json.loads(handlers.create_ticket(post_event(VALID), None)["body"])["id"]
+
+        changed = handlers.change_ticket_priority(
+            patch_event(ticket_id, {"priority": "baixa"}), None
+        )
+
+        assert changed["statusCode"] == 200
+        fetched = json.loads(handlers.get_ticket(get_event(ticket_id), None)["body"])
+        assert fetched["priority"] == "baixa"
+        assert [(c["from"], c["to"]) for c in fetched["priorityHistory"]] == [("alta", "baixa")]
