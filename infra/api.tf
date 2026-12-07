@@ -39,6 +39,16 @@ locals {
       params      = { "method.request.path.id" = true }
       source_path = "GET/tickets/*"
     }
+    list = {
+      resource_id = aws_api_gateway_resource.tickets.id
+      method      = "GET"
+      params = {
+        "method.request.querystring.status"   = false
+        "method.request.querystring.priority" = false
+        "method.request.querystring.limit"    = false
+      }
+      source_path = "GET/tickets"
+    }
     change_priority = {
       resource_id = aws_api_gateway_resource.priority.id
       method      = "PATCH"
