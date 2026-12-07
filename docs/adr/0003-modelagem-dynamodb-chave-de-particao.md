@@ -57,3 +57,9 @@ tabela sem migração de esquema.
   `pk`/`sk`/`entityType` ao reconstruir o chamado.
 - Modo on-demand: sem planejamento de capacidade; custo por requisição.
 - O GSI de A4 será criado numa change futura com o `terraform apply` (criação de GSI é online).
+
+## Atualizações
+
+- 2026-12-07: A3 foi implementado com o histórico **dentro do item** em vez de itens `EVENT#`
+  — ver [ADR 0004](0004-historico-de-prioridade-no-item.md). A4 foi implementado como planejado,
+  com 4 shards — ver [ADR 0005](0005-gsi-esparso-com-write-sharding.md).
