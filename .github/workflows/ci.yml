@@ -1,0 +1,104 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  AWS_ACCESS_KEY_ID: test
+  AWS_SECRET_ACCESS_KEY: test
+  AWS_DEFAULT_REGION: us-east-1
+  OPENSPEC_TELEMETRY: '0'
+
+jobs:
+  unit:
+    name: Unitários, lint e OpenSpec
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - name: Instalar dependências
+        run: uv sync --locked
+
+      - name: Lint (ruff)
+        run: |
+          uv run ruff check .
+          uv run ruff format --check .
+
+      - name: Testes unitários (pytest)
+        run: uv run pytest -v
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.17.3
+          terraform_wrapper: false
+
+      - name: Terraform fmt, validate e test (mock_provider)
+        working-directory: infra
+        run: |
+          terraform fmt -check -recursive
+          terraform init -backend=false -input=false
+          terraform validate
+          terraform test
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Validar specs OpenSpec
+        run: |
+          npm i -g @fission-ai/openspec@2.2.0
+          openspec validate --all --strict
+
+  integration:
+    name: Integração (Terraform + LocalStack)
+    runs-on: ubuntu-latest
+    needs: unit
+    services:
+      localstack:
+        image: localstack/localstack:4.9
+        ports:
+          - 4566:4566
+        env:
+          SERVICES: apigateway,lambda,dynamodb,iam,sts,logs
+          LAMBDA_RUNTIME_ENVIRONMENT_TIMEOUT: '60'
+        volumes:
+          - /var/run/docker.sock:/var/run/docker.sock
+        options: >-
+          --health-cmd "curl -fs http://localhost:4566/_localstack/health"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      LOCALSTACK_ENDPOINT: http://localhost:4566
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.17.3
+          terraform_wrapper: false
+
+      - name: Instalar dependências
+        run: uv sync --locked
+
+      - name: Pré-carregar imagem do runtime Lambda
+        run: docker pull public.ecr.aws/lambda/python:3.12
+
+      - name: Teste de integração (apply -> HTTP -> destroy)
+        run: uv run pytest -m integration -v
+
+      - name: Logs da LocalStack (em caso de falha)
+        if: failure()
+        run: docker logs "${{ job.services.localstack.id }}" | tail -200
