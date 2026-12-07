@@ -16,8 +16,9 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any
 
-from tickets.domain import HistoryLimitError, Priority, Ticket, ValidationError
+from tickets.domain import STATUS_ABERTO, HistoryLimitError, Priority, Ticket, ValidationError
 from tickets.repository import (
+    DEFAULT_LIST_LIMIT,
     ConcurrentModificationError,
     DynamoDbTicketRepository,
     TicketRepository,
@@ -151,6 +152,41 @@ def make_change_priority_handler(repository: TicketRepository, *, clock: Clock) 
     return handler
 
 
+MAX_LIST_LIMIT = 100
+
+
+def _parse_limit(raw: str | None) -> int:
+    if raw is None:
+        return DEFAULT_LIST_LIMIT
+    text = raw.strip()
+    if not text.isdigit() or not 1 <= int(text) <= MAX_LIST_LIMIT:
+        raise ValidationError(f"limit deve ser um inteiro entre 1 e {MAX_LIST_LIMIT}")
+    return int(text)
+
+
+def make_list_handler(repository: TicketRepository) -> Handler:
+    """GET /tickets?status=aberto&priority=<p>&limit=<n> — GSI esparso (ADR 0005)."""
+
+    def handler(event: Event, _context: Any) -> Response:
+        params = event.get("queryStringParameters") or {}
+        try:
+            status = (params.get("status") or STATUS_ABERTO).strip().lower()
+            if status != STATUS_ABERTO:
+                raise ValidationError(f"status {status!r} não suportado (use {STATUS_ABERTO})")
+            raw_priority = params.get("priority")
+            priority = None if raw_priority is None else Priority.parse(raw_priority)
+            limit = _parse_limit(params.get("limit"))
+            tickets = repository.list_open(priority=priority, limit=limit)
+        except ValidationError as exc:
+            return _error(400, "validation_error", str(exc))
+        except Exception:
+            logger.exception("falha ao listar chamados")
+            return _error(500, "internal_error", "erro interno")
+        return _response(200, {"items": [t.to_dict() for t in tickets], "count": len(tickets)})
+
+    return handler
+
+
 # --- Composition root (executado uma vez por ambiente de execução da Lambda) ---------------
 
 _handlers: dict[str, Handler] = {}
@@ -171,6 +207,7 @@ def _build() -> dict[str, Handler]:
         ),
         "get": make_get_handler(repository),
         "change_priority": make_change_priority_handler(repository, clock=_system_clock),
+        "list": make_list_handler(repository),
     }
 
 
@@ -195,3 +232,7 @@ def get_ticket(event: Event, context: Any) -> Response:
 
 def change_ticket_priority(event: Event, context: Any) -> Response:
     return _handler("change_priority")(event, context)
+
+
+def list_tickets(event: Event, context: Any) -> Response:
+    return _handler("list")(event, context)
