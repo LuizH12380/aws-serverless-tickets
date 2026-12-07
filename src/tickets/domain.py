@@ -6,18 +6,24 @@ Módulo puro: não conhece AWS, HTTP nem DynamoDB.
 from __future__ import annotations
 
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from enum import Enum
 from typing import Any
 
 TITLE_MAX_LENGTH = 120
 DESCRIPTION_MAX_LENGTH = 5000
+REASON_MAX_LENGTH = 500
+MAX_PRIORITY_CHANGES = 50
 STATUS_ABERTO = "aberto"
 
 
 class ValidationError(ValueError):
     """Uma invariante do domínio foi violada pela entrada recebida."""
+
+
+class HistoryLimitError(Exception):
+    """O chamado já atingiu o número máximo de mudanças de prioridade (ADR 0004)."""
 
 
 def _strip_accents(text: str) -> str:
@@ -76,6 +82,49 @@ def from_iso(text: str) -> datetime:
     return datetime.fromisoformat(text.replace("Z", "+00:00")).astimezone(UTC)
 
 
+def _optional_text(field: str, value: object, max_length: int) -> str | None:
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    if not isinstance(value, str):
+        raise ValidationError(f"{field} deve ser texto")
+    text = value.strip()
+    if len(text) > max_length:
+        raise ValidationError(f"{field} deve ter no máximo {max_length} caracteres")
+    return text
+
+
+def _require_aware(instant: datetime, name: str) -> None:
+    if instant.tzinfo is None:
+        raise ValueError(f"{name} precisa ter fuso horário")
+
+
+@dataclass(frozen=True, slots=True)
+class PriorityChange:
+    """Entrada do histórico de prioridade (value object)."""
+
+    from_priority: Priority
+    to_priority: Priority
+    changed_at: datetime
+    reason: str | None = None
+
+    def to_dict(self) -> dict[str, str | None]:
+        return {
+            "from": self.from_priority.value,
+            "to": self.to_priority.value,
+            "changedAt": to_iso(self.changed_at),
+            "reason": self.reason,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> PriorityChange:
+        return cls(
+            from_priority=Priority(data["from"]),
+            to_priority=Priority(data["to"]),
+            changed_at=from_iso(data["changedAt"]),
+            reason=data.get("reason"),
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class Ticket:
     """Chamado: agregado raiz do contexto Atendimento."""
@@ -87,6 +136,7 @@ class Ticket:
     status: str
     opened_at: datetime
     sla_due_at: datetime
+    priority_history: tuple[PriorityChange, ...] = ()
 
     @classmethod
     def open(
@@ -98,8 +148,7 @@ class Ticket:
         priority: Priority,
         opened_at: datetime,
     ) -> Ticket:
-        if opened_at.tzinfo is None:
-            raise ValueError("opened_at precisa ter fuso horário")
+        _require_aware(opened_at, "opened_at")
         return cls(
             id=ticket_id,
             title=_require_text("título", title, TITLE_MAX_LENGTH),
@@ -110,7 +159,35 @@ class Ticket:
             sla_due_at=sla_due_at(priority, opened_at).astimezone(UTC),
         )
 
-    def to_dict(self) -> dict[str, str]:
+    def change_priority(
+        self, new_priority: Priority, *, changed_at: datetime, reason: object = None
+    ) -> Ticket:
+        """Nova prioridade com prazo recalculado a partir da abertura e entrada no histórico.
+
+        Mesma prioridade devolve o próprio chamado (operação idempotente, sem histórico).
+        """
+        _require_aware(changed_at, "changed_at")
+        clean_reason = _optional_text("motivo", reason, REASON_MAX_LENGTH)
+        if new_priority is self.priority:
+            return self
+        if len(self.priority_history) >= MAX_PRIORITY_CHANGES:
+            raise HistoryLimitError(
+                f"chamado já teve {MAX_PRIORITY_CHANGES} mudanças de prioridade"
+            )
+        change = PriorityChange(
+            from_priority=self.priority,
+            to_priority=new_priority,
+            changed_at=changed_at.astimezone(UTC),
+            reason=clean_reason,
+        )
+        return replace(
+            self,
+            priority=new_priority,
+            sla_due_at=sla_due_at(new_priority, self.opened_at),
+            priority_history=(*self.priority_history, change),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
         return {
             "id": self.id,
             "title": self.title,
@@ -119,6 +196,7 @@ class Ticket:
             "status": self.status,
             "openedAt": to_iso(self.opened_at),
             "slaDueAt": to_iso(self.sla_due_at),
+            "priorityHistory": [change.to_dict() for change in self.priority_history],
         }
 
     @classmethod
@@ -131,4 +209,7 @@ class Ticket:
             status=data["status"],
             opened_at=from_iso(data["openedAt"]),
             sla_due_at=from_iso(data["slaDueAt"]),
+            priority_history=tuple(
+                PriorityChange.from_dict(change) for change in data.get("priorityHistory") or ()
+            ),
         )
