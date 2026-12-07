@@ -1,0 +1,29 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfstate*
+.terraform.tfstate.lock.info
+crash.log
+*.tfvars
+!example.tfvars
+override.tf
+override.tf.json
+
+# Artefatos de build
+*.zip
+build/
+
+# Ambiente
+.env
+.env.*
+.DS_Store

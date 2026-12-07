@@ -1,0 +1,30 @@
+schema: spec-driven
+
+context: |
+  Language: Portuguese
+  All artifacts must be written in Portuguese (pt-BR).
+  Keep OpenSpec structural headings and SHALL/MUST keywords in English.
+
+  Projeto: aws-serverless-tickets — versão serverless do domínio fictício de chamados de
+  suporte (contexto "Atendimento") do repositório support-tickets-api. Domínio inventado,
+  sem dados reais.
+  Stack: API Gateway (REST, integração AWS_PROXY) + AWS Lambda em Python 3.12 (boto3) +
+  DynamoDB (on-demand), infraestrutura em Terraform >= 1.9 (provider hashicorp/aws 5.x).
+  Nenhuma conta AWS real: tudo roda contra LocalStack 4.9 (localstack/localstack:4.9),
+  com a infra pronta para conta real via variável `use_localstack`.
+  Código em src/tickets: domain.py (Priority, política de SLA, Ticket — puro, sem boto3),
+  repository.py (porta + adaptador DynamoDB), handlers.py (Lambdas; relógio, gerador de id
+  e repositório injetáveis). Infra em infra/ (Terraform + testes `terraform test` com
+  mock_provider).
+  Ferramentas: uv, pytest (unitários com dublês e moto; integração marcada `-m integration`
+  faz terraform apply na LocalStack), ruff (lint/format).
+  Práticas: serverless, IaC, modelagem DynamoDB (ADR de chave de partição), TDD.
+  Linguagem ubíqua em português (chamado, prioridade, prazo de SLA); identificadores em
+  inglês (Ticket, Priority, slaDueAt). IAM de menor privilégio e tags padrão
+  (project, env, managed-by=terraform) em todos os recursos.
+
+rules:
+  proposal:
+    - Descrever a fatia vertical entregue e o que fica fora do escopo
+  tasks:
+    - Cada tarefa deve dizer como será verificada (teste unitário, terraform test ou integração na LocalStack)
