@@ -4,8 +4,12 @@ import pytest
 
 from tickets.domain import (
     DESCRIPTION_MAX_LENGTH,
+    MAX_PRIORITY_CHANGES,
+    REASON_MAX_LENGTH,
     TITLE_MAX_LENGTH,
+    HistoryLimitError,
     Priority,
+    PriorityChange,
     Ticket,
     ValidationError,
     sla_due_at,
@@ -112,8 +116,121 @@ class TestTicketOpen:
             "status": "aberto",
             "openedAt": "2026-01-10T09:00:00.000Z",
             "slaDueAt": "2026-01-10T17:00:00.000Z",
+            "priorityHistory": [],
         }
 
     def test_reconstroi_a_partir_da_representacao(self):
         ticket = self.open()
         assert Ticket.from_dict(ticket.to_dict()) == ticket
+
+    def test_reconstroi_item_antigo_sem_historico(self):
+        data = self.open().to_dict()
+        del data["priorityHistory"]
+        assert Ticket.from_dict(data).priority_history == ()
+
+
+def open_ticket(priority=Priority.BAIXA):
+    return Ticket.open(
+        ticket_id=TICKET_ID,
+        title="Sem rede",
+        description="Switch apagado",
+        priority=priority,
+        opened_at=OPENED_AT,
+    )
+
+
+CHANGED_AT = datetime(2026, 1, 10, 10, 30, tzinfo=UTC)
+
+
+class TestChangePriority:
+    def test_recalcula_prazo_a_partir_da_abertura(self):
+        changed = open_ticket(Priority.BAIXA).change_priority(
+            Priority.CRITICA, changed_at=CHANGED_AT
+        )
+        assert changed.priority is Priority.CRITICA
+        assert changed.sla_due_at == datetime(2026, 1, 10, 13, tzinfo=UTC)
+        assert changed.opened_at == OPENED_AT
+
+    def test_baixar_prioridade_estende_o_prazo(self):
+        changed = open_ticket(Priority.CRITICA).change_priority(
+            Priority.MEDIA, changed_at=CHANGED_AT
+        )
+        assert changed.sla_due_at == datetime(2026, 1, 11, 9, tzinfo=UTC)
+
+    def test_registra_mudanca_no_historico(self):
+        changed = open_ticket(Priority.ALTA).change_priority(
+            Priority.CRITICA, changed_at=CHANGED_AT, reason="  Afeta o andar todo "
+        )
+        assert changed.priority_history == (
+            PriorityChange(
+                from_priority=Priority.ALTA,
+                to_priority=Priority.CRITICA,
+                changed_at=CHANGED_AT,
+                reason="Afeta o andar todo",
+            ),
+        )
+
+    def test_historico_acumula_na_ordem(self):
+        ticket = (
+            open_ticket(Priority.ALTA)
+            .change_priority(Priority.CRITICA, changed_at=CHANGED_AT)
+            .change_priority(Priority.MEDIA, changed_at=CHANGED_AT + timedelta(hours=1))
+        )
+        assert [(c.from_priority, c.to_priority) for c in ticket.priority_history] == [
+            (Priority.ALTA, Priority.CRITICA),
+            (Priority.CRITICA, Priority.MEDIA),
+        ]
+
+    def test_nao_altera_o_chamado_original(self):
+        original = open_ticket(Priority.BAIXA)
+        original.change_priority(Priority.ALTA, changed_at=CHANGED_AT)
+        assert original.priority is Priority.BAIXA
+        assert original.priority_history == ()
+
+    def test_mesma_prioridade_e_no_op(self):
+        ticket = open_ticket(Priority.ALTA)
+        assert ticket.change_priority(Priority.ALTA, changed_at=CHANGED_AT) is ticket
+
+    @pytest.mark.parametrize("reason", ["", "   ", None])
+    def test_motivo_vazio_vira_nulo(self, reason):
+        changed = open_ticket().change_priority(Priority.ALTA, changed_at=CHANGED_AT, reason=reason)
+        assert changed.priority_history[0].reason is None
+
+    def test_rejeita_motivo_longo_ou_que_nao_e_texto(self):
+        ticket = open_ticket()
+        ticket.change_priority(Priority.ALTA, changed_at=CHANGED_AT, reason="x" * REASON_MAX_LENGTH)
+        with pytest.raises(ValidationError, match="motivo"):
+            ticket.change_priority(
+                Priority.ALTA, changed_at=CHANGED_AT, reason="x" * (REASON_MAX_LENGTH + 1)
+            )
+        with pytest.raises(ValidationError, match="motivo"):
+            ticket.change_priority(Priority.ALTA, changed_at=CHANGED_AT, reason=42)
+
+    def test_limite_de_mudancas(self):
+        ticket = open_ticket(Priority.BAIXA)
+        cycle = [Priority.ALTA, Priority.BAIXA]
+        for i in range(MAX_PRIORITY_CHANGES):
+            ticket = ticket.change_priority(cycle[i % 2], changed_at=CHANGED_AT)
+        assert len(ticket.priority_history) == MAX_PRIORITY_CHANGES
+        with pytest.raises(HistoryLimitError):
+            ticket.change_priority(Priority.CRITICA, changed_at=CHANGED_AT)
+
+    def test_exige_instante_com_fuso(self):
+        with pytest.raises(ValueError):
+            open_ticket().change_priority(Priority.ALTA, changed_at=datetime(2026, 1, 10, 10))
+
+    def test_representacao_e_reconstrucao_do_historico(self):
+        changed = open_ticket(Priority.ALTA).change_priority(
+            Priority.CRITICA, changed_at=CHANGED_AT, reason="Afeta o andar todo"
+        )
+        data = changed.to_dict()
+        assert data["priorityHistory"] == [
+            {
+                "from": "alta",
+                "to": "critica",
+                "changedAt": "2026-01-10T10:30:00.000Z",
+                "reason": "Afeta o andar todo",
+            }
+        ]
+        assert data["slaDueAt"] == "2026-01-10T13:00:00.000Z"
+        assert Ticket.from_dict(data) == changed
