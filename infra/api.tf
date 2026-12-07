@@ -19,6 +19,12 @@ resource "aws_api_gateway_resource" "ticket" {
   path_part   = "{id}"
 }
 
+resource "aws_api_gateway_resource" "priority" {
+  rest_api_id = aws_api_gateway_rest_api.this.id
+  parent_id   = aws_api_gateway_resource.ticket.id
+  path_part   = "priority"
+}
+
 locals {
   routes = {
     create = {
@@ -32,6 +38,12 @@ locals {
       method      = "GET"
       params      = { "method.request.path.id" = true }
       source_path = "GET/tickets/*"
+    }
+    change_priority = {
+      resource_id = aws_api_gateway_resource.priority.id
+      method      = "PATCH"
+      params      = { "method.request.path.id" = true }
+      source_path = "PATCH/tickets/*/priority"
     }
   }
 }
@@ -72,6 +84,7 @@ resource "aws_api_gateway_deployment" "this" {
     redeployment = sha1(jsonencode([
       aws_api_gateway_resource.tickets.id,
       aws_api_gateway_resource.ticket.id,
+      aws_api_gateway_resource.priority.id,
       [for m in aws_api_gateway_method.this : m.id],
       [for i in aws_api_gateway_integration.this : i.id],
     ]))
