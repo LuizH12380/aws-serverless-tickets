@@ -53,6 +53,18 @@ def patch_event(ticket_id, body, *, raw=False):
     }
 
 
+def list_event(params=None):
+    return {
+        "resource": "/tickets",
+        "path": "/tickets",
+        "httpMethod": "GET",
+        "queryStringParameters": params,
+        "pathParameters": None,
+        "body": None,
+        "isBase64Encoded": False,
+    }
+
+
 def body_of(response):
     assert response["headers"]["Content-Type"] == "application/json; charset=utf-8"
     return json.loads(response["body"])
@@ -309,6 +321,113 @@ class TestChangePriority:
         assert body_of(response) == {"error": "internal_error", "message": "erro interno"}
 
 
+LIST_IDS = {
+    "baixa": "00000000-0000-4000-8000-000000000001",
+    "critica": "00000000-0000-4000-8000-000000000002",
+    "media": "00000000-0000-4000-8000-000000000003",
+    "alta": "00000000-0000-4000-8000-000000000004",
+}
+
+
+class TestListTickets:
+    IDS = LIST_IDS
+
+    @pytest.fixture
+    def seeded(self, repo):
+        for priority, ticket_id in self.IDS.items():
+            create = handlers.make_create_handler(
+                repo, clock=lambda: NOW, new_id=lambda ticket_id=ticket_id: ticket_id
+            )
+            create(post_event({**VALID, "priority": priority}), None)
+        return repo
+
+    @pytest.fixture
+    def list_(self, repo):
+        return handlers.make_list_handler(repo)
+
+    def priorities(self, response):
+        return [item["priority"] for item in body_of(response)["items"]]
+
+    @pytest.mark.parametrize("params", [None, {}, {"status": "aberto"}, {"status": "Aberto"}])
+    def test_lista_abertos_do_mais_urgente_ao_menos_urgente(self, seeded, list_, params):
+        response = list_(list_event(params), None)
+
+        assert response["statusCode"] == 200
+        body = body_of(response)
+        assert self.priorities(response) == ["critica", "alta", "media", "baixa"]
+        assert body["count"] == 4
+        assert body["items"][0] == {
+            "id": self.IDS["critica"],
+            "title": VALID["title"],
+            "description": VALID["description"],
+            "priority": "critica",
+            "status": "aberto",
+            "openedAt": "2026-01-10T09:00:00.000Z",
+            "slaDueAt": "2026-01-10T13:00:00.000Z",
+            "priorityHistory": [],
+        }
+
+    def test_filtra_por_prioridade_com_acento(self, seeded, list_):
+        response = list_(list_event({"priority": "média"}), None)
+        assert response["statusCode"] == 200
+        assert self.priorities(response) == ["media"]
+        assert body_of(response)["count"] == 1
+
+    def test_respeita_o_limite(self, seeded, list_):
+        response = list_(list_event({"limit": "2"}), None)
+        assert self.priorities(response) == ["critica", "alta"]
+        assert body_of(response)["count"] == 2
+
+    def test_lista_vazia(self, list_):
+        response = list_(list_event(), None)
+        assert response["statusCode"] == 200
+        assert body_of(response) == {"items": [], "count": 0}
+
+    def test_limite_padrao_e_50(self, repo):
+        calls = []
+
+        class SpyRepo:
+            def list_open(self, *, priority=None, limit):
+                calls.append((priority, limit))
+                return []
+
+        handlers.make_list_handler(SpyRepo())(list_event(), None)
+        assert calls == [(None, 50)]
+
+    @pytest.mark.parametrize(
+        "params",
+        [
+            {"status": "fechado"},
+            {"priority": "urgentissima"},
+            {"limit": "0"},
+            {"limit": "101"},
+            {"limit": "abc"},
+            {"limit": "2.5"},
+        ],
+        ids=[
+            "status-nao-suportado",
+            "prioridade-desconhecida",
+            "limite-zero",
+            "limite-acima",
+            "limite-texto",
+            "limite-decimal",
+        ],
+    )
+    def test_parametro_invalido_responde_400(self, list_, params):
+        response = list_(list_event(params), None)
+        assert response["statusCode"] == 400
+        assert body_of(response)["error"] == "validation_error"
+
+    def test_falha_inesperada_responde_500_sem_vazar_detalhes(self):
+        class BrokenRepo:
+            def list_open(self, **_kwargs):
+                raise RuntimeError("segredo interno")
+
+        response = handlers.make_list_handler(BrokenRepo())(list_event(), None)
+        assert response["statusCode"] == 500
+        assert body_of(response) == {"error": "internal_error", "message": "erro interno"}
+
+
 class TestLambdaEntrypoints:
     """Os handlers exportados montam o repositório real a partir de TABLE_NAME."""
 
@@ -324,6 +443,18 @@ class TestLambdaEntrypoints:
                 AttributeDefinitions=[
                     {"AttributeName": "pk", "AttributeType": "S"},
                     {"AttributeName": "sk", "AttributeType": "S"},
+                    {"AttributeName": "gsi1pk", "AttributeType": "S"},
+                    {"AttributeName": "gsi1sk", "AttributeType": "S"},
+                ],
+                GlobalSecondaryIndexes=[
+                    {
+                        "IndexName": "gsi1",
+                        "KeySchema": [
+                            {"AttributeName": "gsi1pk", "KeyType": "HASH"},
+                            {"AttributeName": "gsi1sk", "KeyType": "RANGE"},
+                        ],
+                        "Projection": {"ProjectionType": "ALL"},
+                    }
                 ],
                 BillingMode="PAY_PER_REQUEST",
             )
@@ -352,3 +483,12 @@ class TestLambdaEntrypoints:
         fetched = json.loads(handlers.get_ticket(get_event(ticket_id), None)["body"])
         assert fetched["priority"] == "baixa"
         assert [(c["from"], c["to"]) for c in fetched["priorityHistory"]] == [("alta", "baixa")]
+
+    def test_lista_pelo_indice_do_dynamodb(self, table_env):
+        for priority in ("baixa", "critica"):
+            handlers.create_ticket(post_event({**VALID, "priority": priority}), None)
+
+        listed = handlers.list_tickets(list_event({"status": "aberto"}), None)
+
+        assert listed["statusCode"] == 200
+        assert [i["priority"] for i in json.loads(listed["body"])["items"]] == ["critica", "baixa"]
