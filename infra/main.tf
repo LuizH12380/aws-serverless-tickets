@@ -4,12 +4,20 @@ locals {
   # Uma Lambda por rota, cada uma só com a ação DynamoDB que usa (menor privilégio).
   functions = {
     create = {
+      name             = "create-ticket"
       handler          = "tickets.handlers.create_ticket"
       dynamodb_actions = ["dynamodb:PutItem"]
     }
     get = {
+      name             = "get-ticket"
       handler          = "tickets.handlers.get_ticket"
       dynamodb_actions = ["dynamodb:GetItem"]
+    }
+    change_priority = {
+      # GetItem lê openedAt/prioridade; UpdateItem condicional grava tudo de uma vez (ADR 0004).
+      name             = "change-ticket-priority"
+      handler          = "tickets.handlers.change_ticket_priority"
+      dynamodb_actions = ["dynamodb:GetItem", "dynamodb:UpdateItem"]
     }
   }
 }
@@ -68,7 +76,7 @@ data "aws_iam_policy_document" "lambda_assume" {
 
 resource "aws_iam_role" "lambda" {
   for_each           = local.functions
-  name               = "${local.name}-${each.key}-ticket"
+  name               = "${local.name}-${each.value.name}"
   assume_role_policy = data.aws_iam_policy_document.lambda_assume.json
 }
 
@@ -100,14 +108,14 @@ resource "aws_iam_role_policy" "lambda" {
 
 resource "aws_cloudwatch_log_group" "lambda" {
   for_each          = local.functions
-  name              = "/aws/lambda/${local.name}-${each.key}-ticket"
+  name              = "/aws/lambda/${local.name}-${each.value.name}"
   retention_in_days = var.log_retention_days
 }
 
 resource "aws_lambda_function" "this" {
   for_each = local.functions
 
-  function_name    = "${local.name}-${each.key}-ticket"
+  function_name    = "${local.name}-${each.value.name}"
   role             = aws_iam_role.lambda[each.key].arn
   runtime          = var.lambda_runtime
   handler          = each.value.handler
