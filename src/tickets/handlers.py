@@ -1,0 +1,148 @@
+"""Handlers Lambda (integração AWS_PROXY do API Gateway REST).
+
+`make_*_handler` recebem as dependências (repositório, relógio, gerador de id) para que os
+testes usem dublês. `create_ticket` e `get_ticket` são os entrypoints configurados na Lambda
+e montam o repositório DynamoDB a partir da variável de ambiente `TABLE_NAME`.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import logging
+import os
+import uuid
+from collections.abc import Callable
+from datetime import UTC, datetime
+from typing import Any
+
+from tickets.domain import Priority, Ticket, ValidationError
+from tickets.repository import DynamoDbTicketRepository, TicketRepository
+
+logger = logging.getLogger(__name__)
+logger.setLevel(logging.INFO)
+
+Event = dict[str, Any]
+Response = dict[str, Any]
+Handler = Callable[[Event, Any], Response]
+Clock = Callable[[], datetime]
+IdGenerator = Callable[[], str]
+
+
+def _response(status: int, body: dict[str, Any], headers: dict[str, str] | None = None) -> Response:
+    return {
+        "statusCode": status,
+        "headers": {"Content-Type": "application/json; charset=utf-8", **(headers or {})},
+        "body": json.dumps(body, ensure_ascii=False),
+    }
+
+
+def _error(status: int, error: str, message: str) -> Response:
+    return _response(status, {"error": error, "message": message})
+
+
+def _parse_body(event: Event) -> dict[str, Any]:
+    raw = event.get("body")
+    if not raw:
+        raise ValidationError("corpo da requisição é obrigatório")
+    if event.get("isBase64Encoded"):
+        raw = base64.b64decode(raw).decode("utf-8")
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValidationError("corpo não é um JSON válido") from exc
+    if not isinstance(data, dict):
+        raise ValidationError("corpo deve ser um objeto JSON")
+    return data
+
+
+def _is_uuid(value: str) -> bool:
+    try:
+        uuid.UUID(value)
+    except ValueError:
+        return False
+    return True
+
+
+def make_create_handler(
+    repository: TicketRepository, *, clock: Clock, new_id: IdGenerator
+) -> Handler:
+    def handler(event: Event, _context: Any) -> Response:
+        try:
+            data = _parse_body(event)
+            ticket = Ticket.open(
+                ticket_id=new_id(),
+                title=data.get("title"),
+                description=data.get("description"),
+                priority=Priority.parse(data.get("priority")),
+                opened_at=clock(),
+            )
+            repository.add(ticket)
+        except ValidationError as exc:
+            return _error(400, "validation_error", str(exc))
+        except Exception:
+            logger.exception("falha ao abrir chamado")
+            return _error(500, "internal_error", "erro interno")
+        logger.info("chamado aberto id=%s prioridade=%s", ticket.id, ticket.priority.value)
+        return _response(201, ticket.to_dict(), {"Location": f"/tickets/{ticket.id}"})
+
+    return handler
+
+
+def make_get_handler(repository: TicketRepository) -> Handler:
+    def handler(event: Event, _context: Any) -> Response:
+        ticket_id = (event.get("pathParameters") or {}).get("id") or ""
+        not_found = _error(404, "not_found", f"chamado {ticket_id!r} não encontrado")
+        if not _is_uuid(ticket_id):
+            return not_found
+        try:
+            ticket = repository.get(ticket_id)
+        except Exception:
+            logger.exception("falha ao consultar chamado")
+            return _error(500, "internal_error", "erro interno")
+        if ticket is None:
+            return not_found
+        return _response(200, ticket.to_dict())
+
+    return handler
+
+
+# --- Composition root (executado uma vez por ambiente de execução da Lambda) ---------------
+
+_handlers: dict[str, Handler] = {}
+
+
+def _system_clock() -> datetime:
+    return datetime.now(UTC)
+
+
+def _build() -> dict[str, Handler]:
+    import boto3  # importado aqui para o domínio/handlers não dependerem de boto3 nos testes
+
+    table = boto3.resource("dynamodb").Table(os.environ["TABLE_NAME"])
+    repository = DynamoDbTicketRepository(table)
+    return {
+        "create": make_create_handler(
+            repository, clock=_system_clock, new_id=lambda: str(uuid.uuid4())
+        ),
+        "get": make_get_handler(repository),
+    }
+
+
+def _handler(name: str) -> Handler:
+    if not _handlers:
+        _handlers.update(_build())
+    return _handlers[name]
+
+
+def reset_dependencies() -> None:
+    """Descarta as dependências montadas (usado nos testes)."""
+    _handlers.clear()
+
+
+def create_ticket(event: Event, context: Any) -> Response:
+    return _handler("create")(event, context)
+
+
+def get_ticket(event: Event, context: Any) -> Response:
+    return _handler("get")(event, context)
