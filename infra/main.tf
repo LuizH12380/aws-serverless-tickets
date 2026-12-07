@@ -7,17 +7,27 @@ locals {
       name             = "create-ticket"
       handler          = "tickets.handlers.create_ticket"
       dynamodb_actions = ["dynamodb:PutItem"]
+      dynamodb_index   = null
     }
     get = {
       name             = "get-ticket"
       handler          = "tickets.handlers.get_ticket"
       dynamodb_actions = ["dynamodb:GetItem"]
+      dynamodb_index   = null
     }
     change_priority = {
       # GetItem lê openedAt/prioridade; UpdateItem condicional grava tudo de uma vez (ADR 0004).
       name             = "change-ticket-priority"
       handler          = "tickets.handlers.change_ticket_priority"
       dynamodb_actions = ["dynamodb:GetItem", "dynamodb:UpdateItem"]
+      dynamodb_index   = null
+    }
+    list = {
+      # Só consulta o índice esparso; não lê nem escreve na tabela base (ADR 0005).
+      name             = "list-tickets"
+      handler          = "tickets.handlers.list_tickets"
+      dynamodb_actions = ["dynamodb:Query"]
+      dynamodb_index   = "gsi1"
     }
   }
 }
@@ -38,6 +48,24 @@ resource "aws_dynamodb_table" "tickets" {
   attribute {
     name = "sk"
     type = "S"
+  }
+
+  attribute {
+    name = "gsi1pk"
+    type = "S"
+  }
+
+  attribute {
+    name = "gsi1sk"
+    type = "S"
+  }
+
+  # Índice esparso de chamados abertos por prazo, com write sharding (docs/adr/0005).
+  global_secondary_index {
+    name            = "gsi1"
+    hash_key        = "gsi1pk"
+    range_key       = "gsi1sk"
+    projection_type = "ALL"
   }
 
   point_in_time_recovery {
@@ -89,10 +117,14 @@ resource "aws_iam_role_policy" "lambda" {
     Version = "2012-10-17"
     Statement = [
       {
-        Sid      = "TicketsTable"
-        Effect   = "Allow"
-        Action   = each.value.dynamodb_actions
-        Resource = [aws_dynamodb_table.tickets.arn]
+        Sid    = "TicketsTable"
+        Effect = "Allow"
+        Action = each.value.dynamodb_actions
+        Resource = [
+          each.value.dynamodb_index == null
+          ? aws_dynamodb_table.tickets.arn
+          : "${aws_dynamodb_table.tickets.arn}/index/${each.value.dynamodb_index}"
+        ]
       },
       {
         Sid      = "OwnLogGroup"
