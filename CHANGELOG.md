@@ -33,6 +33,8 @@ O formato segue o [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e 
 - Mudar a prioridade de chamado fechado responde `409 conflict`; o `UpdateItem` da mudança exige
   `status = aberto` na condição.
 - Chamados fechados passam a incluir `closedAt` e `resolution` na resposta.
+- Dependabot passa a ignorar majors de `hashicorp/aws`, fixando o provider em `~> 5.x`: os
+  waiters do 6.x falham no `apply` na LocalStack 4.9 (PR #5 fechado).
 
 ## [0.2.0] - 2026-12-07
 

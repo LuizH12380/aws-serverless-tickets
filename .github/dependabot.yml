@@ -12,6 +12,10 @@ updates:
     directory: /infra
     schedule:
       interval: weekly
+    # Provider fixo em ~> 5.x: os waiters do 6.x falham na LocalStack 4.9 (ver PR #5).
+    ignore:
+      - dependency-name: "hashicorp/aws"
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: github-actions
     directory: /
