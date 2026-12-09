@@ -73,8 +73,18 @@ run "menor_privilegio_por_funcao" {
   }
 
   assert {
-    condition     = jsondecode(aws_iam_role_policy.lambda["list"].policy).Statement[0].Resource == ["${aws_dynamodb_table.tickets.arn}/index/gsi1"]
-    error_message = "A listagem só pode consultar o índice gsi1 (nem a tabela base)."
+    condition     = jsondecode(aws_iam_role_policy.lambda["list"].policy).Statement[0].Resource == ["${aws_dynamodb_table.tickets.arn}/index/gsi1", "${aws_dynamodb_table.tickets.arn}/index/gsi2"]
+    error_message = "A listagem só pode consultar os índices gsi1 e gsi2 (nem a tabela base)."
+  }
+
+  assert {
+    condition     = jsondecode(aws_iam_role_policy.lambda["close"].policy).Statement[0].Action == ["dynamodb:GetItem", "dynamodb:UpdateItem"]
+    error_message = "A Lambda de fechamento deve ter só dynamodb:GetItem e dynamodb:UpdateItem."
+  }
+
+  assert {
+    condition     = jsondecode(aws_iam_role_policy.lambda["close"].policy).Statement[0].Resource == [aws_dynamodb_table.tickets.arn]
+    error_message = "O fechamento só pode atuar na tabela de chamados."
   }
 
   assert {
@@ -117,6 +127,42 @@ run "gsi_esparso_segue_adr_0005" {
       g.name == "gsi1" && g.hash_key == "gsi1pk" && g.range_key == "gsi1sk" && g.projection_type == "ALL"
     ])
     error_message = "A tabela deve ter o GSI gsi1 (gsi1pk/gsi1sk, projeção ALL)."
+  }
+}
+
+run "gsi_de_fechados_segue_adr_0006" {
+  command = plan
+
+  assert {
+    condition = anytrue([
+      for g in aws_dynamodb_table.tickets.global_secondary_index :
+      g.name == "gsi2" && g.hash_key == "gsi2pk" && g.range_key == "gsi2sk" && g.projection_type == "ALL"
+    ])
+    error_message = "A tabela deve ter o GSI gsi2 (gsi2pk/gsi2sk, projeção ALL) para fechados."
+  }
+}
+
+run "rota_post_de_fechamento" {
+  command = plan
+
+  assert {
+    condition     = aws_api_gateway_resource.close.path_part == "close"
+    error_message = "Deve existir o recurso /tickets/{id}/close."
+  }
+
+  assert {
+    condition     = aws_api_gateway_method.this["close"].http_method == "POST" && aws_lambda_function.this["close"].handler == "tickets.handlers.close_ticket"
+    error_message = "POST /tickets/{id}/close deve apontar para tickets.handlers.close_ticket."
+  }
+
+  assert {
+    condition     = aws_lambda_function.this["close"].function_name == "aws-serverless-tickets-test-close-ticket"
+    error_message = "Nome da Lambda de fechamento incorreto."
+  }
+
+  assert {
+    condition     = aws_api_gateway_method.this["list"].request_parameters["method.request.querystring.overdue"] == false
+    error_message = "GET /tickets deve declarar o parâmetro opcional overdue."
   }
 }
 
