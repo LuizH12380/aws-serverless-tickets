@@ -11,7 +11,7 @@ import subprocess
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import boto3
@@ -262,11 +262,118 @@ def test_listagem_acompanha_mudanca_de_prioridade(api):
     assert ids.index(promoted["id"]) < ids.index(media["id"])
 
 
-@pytest.mark.parametrize("query", ["status=fechado", "priority=urgentissima", "limit=0"])
+@pytest.mark.parametrize(
+    "query",
+    [
+        "status=pendente",
+        "priority=urgentissima",
+        "limit=0",
+        "overdue=sim",
+        "status=fechado&overdue=true",
+    ],
+)
 def test_listagem_com_parametro_invalido_responde_400(api, query):
     status, _, payload = call("GET", f"{api}/tickets?{query}")
     assert status == 400
     assert payload["error"] == "validation_error"
+
+
+def close_ticket(api, ticket_id, body=None):
+    return call("POST", f"{api}/tickets/{ticket_id}/close", body)
+
+
+def test_fecha_chamado_e_troca_de_indice(api, table):
+    ticket = open_ticket(api, "alta", title="Fechamento")
+
+    status, _, closed = close_ticket(api, ticket["id"], {"resolution": "Cabo trocado"})
+
+    assert status == 200, closed
+    assert closed["status"] == "fechado"
+    assert closed["resolution"] == "Cabo trocado"
+    assert closed["closedAt"] >= closed["openedAt"]
+    assert {k: v for k, v in closed.items() if k not in ("status", "closedAt", "resolution")} == {
+        k: v for k, v in ticket.items() if k != "status"
+    }
+
+    item = table.get_item(Key={"pk": f"TICKET#{ticket['id']}", "sk": "TICKET"})["Item"]
+    assert "gsi1pk" not in item and "gsi1sk" not in item
+    assert item["gsi2pk"].startswith("STATUS#fechado#")
+    assert item["gsi2sk"] == closed["closedAt"]
+
+    status, _, fetched = call("GET", f"{api}/tickets/{ticket['id']}")
+    assert status == 200
+    assert fetched == closed
+
+
+def test_fechado_sai_dos_abertos_e_entra_nos_fechados(api):
+    first, second = open_ticket(api, "media"), open_ticket(api, "baixa")
+    assert close_ticket(api, first["id"])[0] == 200
+    assert close_ticket(api, second["id"])[0] == 200
+
+    _, open_ids = listed_ids(api)
+    closed_items, closed_ids = listed_ids(api, "&status=fechado")
+
+    assert first["id"] not in open_ids and second["id"] not in open_ids
+    assert closed_ids.index(second["id"]) < closed_ids.index(first["id"])
+    assert {item["status"] for item in closed_items} == {"fechado"}
+    closed_at = [item["closedAt"] for item in closed_items]
+    assert closed_at == sorted(closed_at, reverse=True)
+
+
+def test_fechar_de_novo_responde_409_e_preserva_o_fechamento(api):
+    ticket = open_ticket(api, "alta")
+    _, _, closed = close_ticket(api, ticket["id"], {"resolution": "Primeira"})
+
+    status, _, payload = close_ticket(api, ticket["id"], {"resolution": "Segunda"})
+
+    assert (status, payload["error"]) == (409, "conflict")
+    _, _, fetched = call("GET", f"{api}/tickets/{ticket['id']}")
+    assert fetched == closed
+
+
+def test_nao_muda_prioridade_de_chamado_fechado(api):
+    ticket = open_ticket(api, "baixa")
+    close_ticket(api, ticket["id"])
+    status, _, payload = call(
+        "PATCH", f"{api}/tickets/{ticket['id']}/priority", {"priority": "critica"}
+    )
+    assert (status, payload["error"]) == (409, "conflict")
+
+
+@pytest.mark.parametrize(
+    ("ticket_id", "body", "expected"),
+    [
+        ("00000000-0000-4000-8000-000000000000", None, (404, "not_found")),
+        (None, {"resolution": "x" * 1001}, (400, "validation_error")),
+    ],
+    ids=["inexistente", "resolucao-longa"],
+)
+def test_fechamento_invalido(api, ticket_id, body, expected):
+    if ticket_id is None:
+        ticket_id = open_ticket(api, "alta")["id"]
+    status, _, payload = close_ticket(api, ticket_id, body)
+    assert (status, payload["error"]) == expected
+
+
+def test_lista_so_vencidos(api, table):
+    overdue = open_ticket(api, "critica", title="Vencido")
+    on_time = open_ticket(api, "critica", title="No prazo")
+    # Recua a abertura e o prazo direto no item (sem esperar 4 h): prazo já passou.
+    past = "2026-01-01T13:00:00.000Z"
+    table.update_item(
+        Key={"pk": f"TICKET#{overdue['id']}", "sk": "TICKET"},
+        UpdateExpression="SET openedAt = :opened, slaDueAt = :due, gsi1sk = :due",
+        ExpressionAttributeValues={":opened": "2026-01-01T09:00:00.000Z", ":due": past},
+    )
+
+    items, ids = listed_ids(api, "&overdue=true")
+
+    assert overdue["id"] in ids
+    assert on_time["id"] not in ids
+    now = datetime.now(UTC).isoformat()
+    assert all(item["slaDueAt"] < now for item in items)
+    _, all_ids = listed_ids(api, "&overdue=false")
+    assert on_time["id"] in all_ids and overdue["id"] in all_ids
 
 
 def test_recursos_tem_tags_padrao(stack, table):
