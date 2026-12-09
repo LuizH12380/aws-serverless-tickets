@@ -18,7 +18,7 @@ jobs:
     name: Unitários, lint e OpenSpec
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: astral-sh/setup-uv@v7
         with:
@@ -79,7 +79,7 @@ jobs:
     env:
       LOCALSTACK_ENDPOINT: http://localhost:4566
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: astral-sh/setup-uv@v7
         with:
