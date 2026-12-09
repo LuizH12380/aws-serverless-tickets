@@ -1,6 +1,6 @@
 [project]
 name = "aws-serverless-tickets"
-version = "0.2.0"
+version = "0.3.0"
 description = "Chamados de suporte serverless (API Gateway + Lambda + DynamoDB) com Terraform e LocalStack"
 readme = "README.md"
 license = "MIT"

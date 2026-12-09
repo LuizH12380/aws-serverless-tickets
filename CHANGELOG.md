@@ -7,6 +7,33 @@ O formato segue o [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e 
 
 ## [Não lançado]
 
+## [0.3.0] - 2026-12-09
+
+### Adicionado
+
+- `POST /tickets/{id}/close`: fecha o chamado com `closedAt` e `resolution` opcional (até 1000
+  caracteres) num único `UpdateItem` condicional que faz `REMOVE gsi1pk, gsi1sk` (sai do índice
+  esparso de abertos) e grava `gsi2pk`/`gsi2sk` (entra no de fechados). Fechar de novo responde
+  `409 conflict` ([ADR 0006](docs/adr/0006-fechamento-por-troca-de-indice-esparso.md)).
+- `GET /tickets?status=fechado`: lista os fechados do fechamento mais recente ao mais antigo,
+  com `priority` e `limit`, via novo GSI esparso `gsi2` (write sharding em 4 partições).
+- `GET /tickets?overdue=true`: só os abertos com SLA estourado, com `gsi1sk < agora` na condição
+  de chave (sem `FilterExpression`).
+- Lambda `close-ticket` (só `GetItem` + `UpdateItem` na tabela), com asserções de menor
+  privilégio no `terraform test`.
+- Testes unitários (domínio, repositório com moto, handlers) e de integração na LocalStack para
+  fechamento, listagem de fechados e vencidos.
+
+### Alterado
+
+- `list-tickets` passa a ter `dynamodb:Query` em `index/gsi1` e `index/gsi2` (continua sem acesso
+  à tabela base).
+- `GET /tickets?status=fechado` deixa de responder `400`; status desconhecido (ex.: `pendente`)
+  continua `400`.
+- Mudar a prioridade de chamado fechado responde `409 conflict`; o `UpdateItem` da mudança exige
+  `status = aberto` na condição.
+- Chamados fechados passam a incluir `closedAt` e `resolution` na resposta.
+
 ## [0.2.0] - 2026-12-07
 
 ### Adicionado
@@ -47,6 +74,7 @@ O formato segue o [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e 
 - CI no GitHub Actions (lint, unitários, Terraform, OpenSpec e integração com LocalStack).
 - ADRs 0001–0003 e specs OpenSpec.
 
-[Não lançado]: https://github.com/LuizH12380/aws-serverless-tickets/compare/v0.2.0...HEAD
+[Não lançado]: https://github.com/LuizH12380/aws-serverless-tickets/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/LuizH12380/aws-serverless-tickets/releases/tag/v0.3.0
 [0.2.0]: https://github.com/LuizH12380/aws-serverless-tickets/releases/tag/v0.2.0
 [0.1.0]: https://github.com/LuizH12380/aws-serverless-tickets/tree/9385bd0
