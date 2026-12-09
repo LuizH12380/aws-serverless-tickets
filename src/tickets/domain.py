@@ -14,8 +14,10 @@ from typing import Any
 TITLE_MAX_LENGTH = 120
 DESCRIPTION_MAX_LENGTH = 5000
 REASON_MAX_LENGTH = 500
+RESOLUTION_MAX_LENGTH = 1000
 MAX_PRIORITY_CHANGES = 50
 STATUS_ABERTO = "aberto"
+STATUS_FECHADO = "fechado"
 
 
 class ValidationError(ValueError):
@@ -24,6 +26,10 @@ class ValidationError(ValueError):
 
 class HistoryLimitError(Exception):
     """O chamado já atingiu o número máximo de mudanças de prioridade (ADR 0004)."""
+
+
+class TicketClosedError(Exception):
+    """A operação exige um chamado aberto, mas ele já está fechado (ADR 0006)."""
 
 
 def _strip_accents(text: str) -> str:
@@ -137,6 +143,8 @@ class Ticket:
     opened_at: datetime
     sla_due_at: datetime
     priority_history: tuple[PriorityChange, ...] = ()
+    closed_at: datetime | None = None
+    resolution: str | None = None
 
     @classmethod
     def open(
@@ -167,6 +175,7 @@ class Ticket:
         Mesma prioridade devolve o próprio chamado (operação idempotente, sem histórico).
         """
         _require_aware(changed_at, "changed_at")
+        self._require_open()
         clean_reason = _optional_text("motivo", reason, REASON_MAX_LENGTH)
         if new_priority is self.priority:
             return self
@@ -187,8 +196,31 @@ class Ticket:
             priority_history=(*self.priority_history, change),
         )
 
+    @property
+    def is_closed(self) -> bool:
+        return self.status == STATUS_FECHADO
+
+    def is_overdue(self, now: datetime) -> bool:
+        """Aberto com o prazo de SLA já ultrapassado em `now`."""
+        return not self.is_closed and self.sla_due_at < now
+
+    def _require_open(self) -> None:
+        if self.is_closed:
+            raise TicketClosedError(f"chamado {self.id!r} já está fechado")
+
+    def close(self, *, closed_at: datetime, resolution: object = None) -> Ticket:
+        """Fecha o chamado registrando o instante e a resolução opcional (ADR 0006)."""
+        _require_aware(closed_at, "closed_at")
+        self._require_open()
+        return replace(
+            self,
+            status=STATUS_FECHADO,
+            closed_at=closed_at.astimezone(UTC),
+            resolution=_optional_text("resolução", resolution, RESOLUTION_MAX_LENGTH),
+        )
+
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "id": self.id,
             "title": self.title,
             "description": self.description,
@@ -198,6 +230,10 @@ class Ticket:
             "slaDueAt": to_iso(self.sla_due_at),
             "priorityHistory": [change.to_dict() for change in self.priority_history],
         }
+        if self.closed_at is not None:
+            data["closedAt"] = to_iso(self.closed_at)
+            data["resolution"] = self.resolution
+        return data
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Ticket:
@@ -212,4 +248,6 @@ class Ticket:
             priority_history=tuple(
                 PriorityChange.from_dict(change) for change in data.get("priorityHistory") or ()
             ),
+            closed_at=from_iso(data["closedAt"]) if data.get("closedAt") else None,
+            resolution=data.get("resolution"),
         )
