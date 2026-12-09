@@ -6,11 +6,13 @@ from tickets.domain import (
     DESCRIPTION_MAX_LENGTH,
     MAX_PRIORITY_CHANGES,
     REASON_MAX_LENGTH,
+    RESOLUTION_MAX_LENGTH,
     TITLE_MAX_LENGTH,
     HistoryLimitError,
     Priority,
     PriorityChange,
     Ticket,
+    TicketClosedError,
     ValidationError,
     sla_due_at,
 )
@@ -234,3 +236,73 @@ class TestChangePriority:
         ]
         assert data["slaDueAt"] == "2026-01-10T13:00:00.000Z"
         assert Ticket.from_dict(data) == changed
+
+
+CLOSED_AT = datetime(2026, 1, 10, 12, 15, tzinfo=UTC)
+
+
+class TestClose:
+    def test_fecha_chamado_aberto_com_instante_e_resolucao(self):
+        closed = open_ticket().close(closed_at=CLOSED_AT, resolution="  Cabo trocado ")
+        assert closed.status == "fechado"
+        assert closed.is_closed
+        assert closed.closed_at == CLOSED_AT
+        assert closed.resolution == "Cabo trocado"
+
+    def test_preserva_prioridade_prazo_e_historico(self):
+        ticket = open_ticket(Priority.BAIXA).change_priority(Priority.ALTA, changed_at=CHANGED_AT)
+        closed = ticket.close(closed_at=CLOSED_AT)
+        assert closed.priority is Priority.ALTA
+        assert closed.sla_due_at == ticket.sla_due_at
+        assert closed.priority_history == ticket.priority_history
+
+    @pytest.mark.parametrize("resolution", ["", "   ", None])
+    def test_resolucao_e_opcional(self, resolution):
+        assert open_ticket().close(closed_at=CLOSED_AT, resolution=resolution).resolution is None
+
+    def test_rejeita_resolucao_longa_ou_que_nao_e_texto(self):
+        ticket = open_ticket()
+        ticket.close(closed_at=CLOSED_AT, resolution="x" * RESOLUTION_MAX_LENGTH)
+        with pytest.raises(ValidationError, match="resolução"):
+            ticket.close(closed_at=CLOSED_AT, resolution="x" * (RESOLUTION_MAX_LENGTH + 1))
+        with pytest.raises(ValidationError, match="resolução"):
+            ticket.close(closed_at=CLOSED_AT, resolution=42)
+
+    def test_nao_fecha_duas_vezes(self):
+        closed = open_ticket().close(closed_at=CLOSED_AT)
+        with pytest.raises(TicketClosedError):
+            closed.close(closed_at=CLOSED_AT + timedelta(hours=1))
+
+    def test_nao_muda_prioridade_de_chamado_fechado(self):
+        closed = open_ticket(Priority.BAIXA).close(closed_at=CLOSED_AT)
+        with pytest.raises(TicketClosedError):
+            closed.change_priority(Priority.CRITICA, changed_at=CLOSED_AT)
+
+    def test_exige_instante_com_fuso(self):
+        with pytest.raises(ValueError):
+            open_ticket().close(closed_at=datetime(2026, 1, 10, 12))
+
+    def test_aberto_nao_expoe_campos_de_fechamento(self):
+        data = open_ticket().to_dict()
+        assert "closedAt" not in data
+        assert "resolution" not in data
+
+    def test_representacao_e_reconstrucao_do_fechado(self):
+        closed = open_ticket().close(closed_at=CLOSED_AT, resolution="Cabo trocado")
+        data = closed.to_dict()
+        assert data["status"] == "fechado"
+        assert data["closedAt"] == "2026-01-10T12:15:00.000Z"
+        assert data["resolution"] == "Cabo trocado"
+        assert Ticket.from_dict(data) == closed
+
+
+class TestOverdue:
+    def test_vencido_quando_o_prazo_ja_passou(self):
+        ticket = open_ticket(Priority.CRITICA)  # vence 13:00
+        assert ticket.is_overdue(datetime(2026, 1, 10, 13, 0, 1, tzinfo=UTC))
+        assert not ticket.is_overdue(datetime(2026, 1, 10, 13, 0, tzinfo=UTC))
+        assert not ticket.is_overdue(datetime(2026, 1, 10, 12, tzinfo=UTC))
+
+    def test_fechado_nunca_esta_vencido(self):
+        closed = open_ticket(Priority.CRITICA).close(closed_at=CLOSED_AT)
+        assert not closed.is_overdue(datetime(2026, 2, 1, tzinfo=UTC))
