@@ -2,21 +2,32 @@
 
 Desenho de chaves (ADR 0003): pk = "TICKET#<id>", sk = "TICKET".
 Índice esparso gsi1 (ADR 0005): gsi1pk = "STATUS#aberto#<shard>", gsi1sk = slaDueAt.
+Índice esparso gsi2 (ADR 0006): gsi2pk = "STATUS#fechado#<shard>", gsi2sk = closedAt.
 """
 
 from __future__ import annotations
 
 import heapq
 import zlib
+from collections.abc import Callable
+from datetime import datetime
 from typing import Any, Protocol
 
-from tickets.domain import STATUS_ABERTO, Priority, PriorityChange, Ticket
+from tickets.domain import (
+    STATUS_ABERTO,
+    STATUS_FECHADO,
+    Priority,
+    PriorityChange,
+    Ticket,
+    to_iso,
+)
 
 ENTITY_TYPE = "Ticket"
 OPEN_INDEX = "gsi1"
+CLOSED_INDEX = "gsi2"
 OPEN_SHARDS = 4
 DEFAULT_LIST_LIMIT = 50
-_KEY_ATTRIBUTES = ("pk", "sk", "entityType", "gsi1pk", "gsi1sk")
+_KEY_ATTRIBUTES = ("pk", "sk", "entityType", "gsi1pk", "gsi1sk", "gsi2pk", "gsi2sk")
 
 
 class DuplicateTicketError(Exception):
@@ -33,9 +44,26 @@ class TicketRepository(Protocol):
     def get(self, ticket_id: str) -> Ticket | None: ...
 
     def list_open(
+        self,
+        *,
+        priority: Priority | None = None,
+        limit: int = DEFAULT_LIST_LIMIT,
+        due_before: datetime | None = None,
+    ) -> list[Ticket]:
+        """Chamados abertos ordenados por (slaDueAt, id), opcionalmente de uma prioridade.
+
+        Com `due_before`, só os de prazo estritamente anterior a esse instante (vencidos).
+        """
+        ...
+
+    def list_closed(
         self, *, priority: Priority | None = None, limit: int = DEFAULT_LIST_LIMIT
     ) -> list[Ticket]:
-        """Chamados abertos ordenados por (slaDueAt, id), opcionalmente de uma prioridade."""
+        """Chamados fechados do fechamento mais recente ao mais antigo (closedAt, id)."""
+        ...
+
+    def close(self, ticket: Ticket) -> None:
+        """Grava o fechamento de `ticket` se o chamado armazenado ainda estiver aberto."""
         ...
 
     def update_priority(self, ticket: Ticket, *, expected_priority: Priority) -> None:
@@ -55,8 +83,22 @@ def _open_partition(shard: int) -> str:
     return f"STATUS#{STATUS_ABERTO}#{shard}"
 
 
+def _closed_partition(shard: int) -> str:
+    return f"STATUS#{STATUS_FECHADO}#{shard}"
+
+
 def _sort_key(ticket: Ticket) -> tuple[Any, str]:
     return (ticket.sla_due_at, ticket.id)
+
+
+def _closed_sort_key(ticket: Ticket) -> tuple[Any, str]:
+    return (ticket.closed_at, ticket.id)
+
+
+def _require_closed(ticket: Ticket) -> datetime:
+    if not ticket.is_closed or ticket.closed_at is None:
+        raise ValueError("chamado precisa estar fechado para gravar o fechamento")
+    return ticket.closed_at
 
 
 def _last_change(ticket: Ticket, expected_priority: Priority) -> PriorityChange:
@@ -89,19 +131,43 @@ class InMemoryTicketRepository:
     def update_priority(self, ticket: Ticket, *, expected_priority: Priority) -> None:
         _last_change(ticket, expected_priority)
         current = self.items.get(ticket.id)
-        if current is None or current.priority is not expected_priority:
+        if current is None or current.is_closed or current.priority is not expected_priority:
             raise ConcurrentModificationError(ticket.id)
         self.items[ticket.id] = ticket
 
+    def close(self, ticket: Ticket) -> None:
+        _require_closed(ticket)
+        current = self.items.get(ticket.id)
+        if current is None or current.is_closed:
+            raise ConcurrentModificationError(ticket.id)
+        self.items[ticket.id] = ticket
+
+    def _matching(self, status: str, priority: Priority | None) -> list[Ticket]:
+        return [
+            t
+            for t in self.items.values()
+            if t.status == status and (priority is None or t.priority is priority)
+        ]
+
     def list_open(
-        self, *, priority: Priority | None = None, limit: int = DEFAULT_LIST_LIMIT
+        self,
+        *,
+        priority: Priority | None = None,
+        limit: int = DEFAULT_LIST_LIMIT,
+        due_before: datetime | None = None,
     ) -> list[Ticket]:
         matching = [
             t
-            for t in self.items.values()
-            if t.status == STATUS_ABERTO and (priority is None or t.priority is priority)
+            for t in self._matching(STATUS_ABERTO, priority)
+            if due_before is None or t.sla_due_at < due_before
         ]
         return sorted(matching, key=_sort_key)[:limit]
+
+    def list_closed(
+        self, *, priority: Priority | None = None, limit: int = DEFAULT_LIST_LIMIT
+    ) -> list[Ticket]:
+        matching = self._matching(STATUS_FECHADO, priority)
+        return sorted(matching, key=_closed_sort_key, reverse=True)[:limit]
 
 
 class DynamoDbTicketRepository:
@@ -129,18 +195,73 @@ class DynamoDbTicketRepository:
         return _from_item(item)
 
     def list_open(
-        self, *, priority: Priority | None = None, limit: int = DEFAULT_LIST_LIMIT
+        self,
+        *,
+        priority: Priority | None = None,
+        limit: int = DEFAULT_LIST_LIMIT,
+        due_before: datetime | None = None,
     ) -> list[Ticket]:
-        """Consulta em leque nos shards do gsi1 e intercala os resultados (ADR 0005)."""
-        per_shard = [self._query_shard(shard, priority, limit) for shard in range(OPEN_SHARDS)]
+        """Consulta em leque nos shards do gsi1 e intercala os resultados (ADR 0005).
+
+        Vencidos (ADR 0006): o corte `gsi1sk < :now` vai na condição de chave, então só os
+        itens vencidos são lidos.
+        """
+        key_condition = "gsi1pk = :pk"
+        values: dict[str, Any] = {}
+        if due_before is not None:
+            key_condition += " AND gsi1sk < :now"
+            values[":now"] = to_iso(due_before)
+        per_shard = [
+            self._query_shard(
+                OPEN_INDEX,
+                _open_partition(shard),
+                key_condition=key_condition,
+                values=values,
+                priority=priority,
+                limit=limit,
+                ascending=True,
+                sort_key=_sort_key,
+            )
+            for shard in range(OPEN_SHARDS)
+        ]
         return list(heapq.merge(*per_shard, key=_sort_key))[:limit]
 
-    def _query_shard(self, shard: int, priority: Priority | None, limit: int) -> list[Ticket]:
+    def list_closed(
+        self, *, priority: Priority | None = None, limit: int = DEFAULT_LIST_LIMIT
+    ) -> list[Ticket]:
+        """Consulta em leque descendente nos shards do gsi2 (ADR 0006)."""
+        per_shard = [
+            self._query_shard(
+                CLOSED_INDEX,
+                _closed_partition(shard),
+                key_condition="gsi2pk = :pk",
+                values={},
+                priority=priority,
+                limit=limit,
+                ascending=False,
+                sort_key=_closed_sort_key,
+            )
+            for shard in range(OPEN_SHARDS)
+        ]
+        return list(heapq.merge(*per_shard, key=_closed_sort_key, reverse=True))[:limit]
+
+    def _query_shard(
+        self,
+        index: str,
+        partition: str,
+        *,
+        key_condition: str,
+        values: dict[str, Any],
+        priority: Priority | None,
+        limit: int,
+        ascending: bool,
+        sort_key: Callable[[Ticket], tuple[Any, str]],
+    ) -> list[Ticket]:
         params: dict[str, Any] = {
-            "IndexName": OPEN_INDEX,
-            "KeyConditionExpression": "gsi1pk = :pk",
-            "ExpressionAttributeValues": {":pk": _open_partition(shard)},
-            "ScanIndexForward": True,
+            "IndexName": index,
+            "KeyConditionExpression": key_condition,
+            "ExpressionAttributeValues": {":pk": partition, **values},
+            "ScanIndexForward": ascending,
             "Limit": limit,
         }
         if priority is not None:
@@ -155,8 +276,9 @@ class DynamoDbTicketRepository:
             if len(tickets) >= limit or not last_key:
                 break
             params["ExclusiveStartKey"] = last_key
-        # Dentro de um shard o índice ordena só por gsi1sk; o desempate por id é feito aqui.
-        return sorted(tickets, key=_sort_key)[:limit]
+        # Dentro de um shard o índice ordena só pela chave de ordenação; o desempate por id é
+        # feito aqui.
+        return sorted(tickets, key=sort_key, reverse=not ascending)[:limit]
 
     def update_priority(self, ticket: Ticket, *, expected_priority: Priority) -> None:
         """Um único `UpdateItem` atômico (ADR 0004): prioridade + prazo + histórico."""
@@ -168,13 +290,45 @@ class DynamoDbTicketRepository:
                     "SET priority = :to, slaDueAt = :sla, gsi1sk = :sla, "
                     "priorityHistory = list_append(if_not_exists(priorityHistory, :empty), :entry)"
                 ),
-                ConditionExpression="attribute_exists(pk) AND priority = :from",
+                ConditionExpression=(
+                    "attribute_exists(pk) AND #status = :open AND priority = :from"
+                ),
+                ExpressionAttributeNames={"#status": "status"},
                 ExpressionAttributeValues={
+                    ":open": STATUS_ABERTO,
                     ":to": ticket.priority.value,
                     ":from": expected_priority.value,
                     ":sla": ticket.to_dict()["slaDueAt"],
                     ":empty": [],
                     ":entry": [change.to_dict()],
+                },
+            )
+        except self._table.meta.client.exceptions.ConditionalCheckFailedException as exc:
+            raise ConcurrentModificationError(ticket.id) from exc
+
+    def close(self, ticket: Ticket) -> None:
+        """Um único `UpdateItem` condicional que troca o chamado de índice (ADR 0006).
+
+        `REMOVE gsi1pk` tira o chamado do índice esparso de abertos; `gsi2pk`/`gsi2sk` o
+        colocam no de fechados.
+        """
+        closed_at = to_iso(_require_closed(ticket))
+        try:
+            self._table.update_item(
+                Key=ticket_key(ticket.id),
+                UpdateExpression=(
+                    "SET #status = :closed, closedAt = :at, resolution = :resolution, "
+                    "gsi2pk = :gsi2pk, gsi2sk = :at "
+                    "REMOVE gsi1pk, gsi1sk"
+                ),
+                ConditionExpression="attribute_exists(pk) AND #status = :open",
+                ExpressionAttributeNames={"#status": "status"},
+                ExpressionAttributeValues={
+                    ":closed": STATUS_FECHADO,
+                    ":open": STATUS_ABERTO,
+                    ":at": closed_at,
+                    ":resolution": ticket.resolution,
+                    ":gsi2pk": _closed_partition(open_shard(ticket.id)),
                 },
             )
         except self._table.meta.client.exceptions.ConditionalCheckFailedException as exc:
