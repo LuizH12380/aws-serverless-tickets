@@ -53,6 +53,18 @@ def patch_event(ticket_id, body, *, raw=False):
     }
 
 
+def close_event(ticket_id, body=None, *, raw=False):
+    return {
+        "resource": "/tickets/{id}/close",
+        "path": f"/tickets/{ticket_id}/close",
+        "httpMethod": "POST",
+        "headers": {"content-type": "application/json"},
+        "pathParameters": {"id": ticket_id},
+        "body": body if raw or body is None else json.dumps(body),
+        "isBase64Encoded": False,
+    }
+
+
 def list_event(params=None):
     return {
         "resource": "/tickets",
@@ -321,6 +333,104 @@ class TestChangePriority:
         assert body_of(response) == {"error": "internal_error", "message": "erro interno"}
 
 
+CLOSED_AT = datetime(2026, 1, 10, 11, 45, tzinfo=UTC)
+
+
+class TestCloseTicket:
+    @pytest.fixture
+    def close(self, repo):
+        return handlers.make_close_handler(repo, clock=lambda: CLOSED_AT)
+
+    @pytest.fixture
+    def ticket_id(self, create):
+        create(post_event(VALID), None)
+        return NEW_ID
+
+    def test_fecha_chamado_aberto_com_resolucao(self, close, get, ticket_id):
+        response = close(close_event(ticket_id, {"resolution": "Cabo trocado"}), None)
+
+        assert response["statusCode"] == 200
+        body = body_of(response)
+        assert body["status"] == "fechado"
+        assert body["closedAt"] == "2026-01-10T11:45:00.000Z"
+        assert body["resolution"] == "Cabo trocado"
+        assert body["priority"] == "alta"
+        assert body_of(get(get_event(ticket_id), None)) == body
+
+    @pytest.mark.parametrize("body", [None, "", "{}"], ids=["sem-corpo", "vazio", "objeto-vazio"])
+    def test_corpo_e_opcional(self, close, ticket_id, body):
+        response = close(close_event(ticket_id, body, raw=True), None)
+        assert response["statusCode"] == 200
+        assert body_of(response)["resolution"] is None
+
+    def test_fechar_duas_vezes_responde_409_sem_alterar(self, repo, close, ticket_id):
+        close(close_event(ticket_id, {"resolution": "Primeira"}), None)
+        later = handlers.make_close_handler(repo, clock=lambda: CLOSED_AT.replace(hour=12))
+
+        response = later(close_event(ticket_id, {"resolution": "Segunda"}), None)
+
+        assert response["statusCode"] == 409
+        assert body_of(response)["error"] == "conflict"
+        stored = repo.get(ticket_id)
+        assert stored.resolution == "Primeira"
+        assert stored.closed_at == CLOSED_AT
+
+    @pytest.mark.parametrize("ticket_id", [MISSING_ID, "nao-e-uuid"])
+    def test_chamado_inexistente_ou_id_invalido_responde_404(self, close, ticket_id):
+        response = close(close_event(ticket_id), None)
+        assert response["statusCode"] == 404
+        assert body_of(response)["error"] == "not_found"
+
+    @pytest.mark.parametrize(
+        ("body", "raw"),
+        [
+            ({"resolution": "x" * 1001}, False),
+            ({"resolution": 42}, False),
+            ('{"resolution":', True),
+            ("[1, 2]", True),
+        ],
+        ids=["resolucao-longa", "resolucao-numero", "json-malformado", "nao-e-objeto"],
+    )
+    def test_entrada_invalida_responde_400_sem_alterar(self, close, repo, ticket_id, body, raw):
+        response = close(close_event(ticket_id, body, raw=raw), None)
+        assert response["statusCode"] == 400
+        assert body_of(response)["error"] == "validation_error"
+        assert repo.get(ticket_id).status == "aberto"
+
+    def test_fechamento_concorrente_responde_409(self, repo, ticket_id):
+        class RacingRepo:
+            def get(self, ticket_id):
+                return repo.get(ticket_id)
+
+            def close(self, ticket):
+                raise ConcurrentModificationError(ticket.id)
+
+        close = handlers.make_close_handler(RacingRepo(), clock=lambda: CLOSED_AT)
+        response = close(close_event(ticket_id), None)
+        assert response["statusCode"] == 409
+        assert body_of(response)["error"] == "conflict"
+
+    def test_mudar_prioridade_de_chamado_fechado_responde_409(self, repo, close, ticket_id):
+        close(close_event(ticket_id), None)
+        change = handlers.make_change_priority_handler(repo, clock=lambda: CLOSED_AT)
+
+        response = change(patch_event(ticket_id, {"priority": "critica"}), None)
+
+        assert response["statusCode"] == 409
+        assert body_of(response)["error"] == "conflict"
+        assert repo.get(ticket_id).priority is Priority.ALTA
+
+    def test_falha_inesperada_responde_500_sem_vazar_detalhes(self, ticket_id):
+        class BrokenRepo:
+            def get(self, ticket_id):
+                raise RuntimeError("segredo interno")
+
+        close = handlers.make_close_handler(BrokenRepo(), clock=lambda: CLOSED_AT)
+        response = close(close_event(ticket_id), None)
+        assert response["statusCode"] == 500
+        assert body_of(response) == {"error": "internal_error", "message": "erro interno"}
+
+
 LIST_IDS = {
     "baixa": "00000000-0000-4000-8000-000000000001",
     "critica": "00000000-0000-4000-8000-000000000002",
@@ -387,17 +497,68 @@ class TestListTickets:
         calls = []
 
         class SpyRepo:
-            def list_open(self, *, priority=None, limit):
-                calls.append((priority, limit))
+            def list_open(self, *, priority=None, limit, due_before=None):
+                calls.append((priority, limit, due_before))
                 return []
 
         handlers.make_list_handler(SpyRepo())(list_event(), None)
-        assert calls == [(None, 50)]
+        assert calls == [(None, 50, None)]
+
+    def test_lista_fechados_do_mais_recente_ao_mais_antigo(self, seeded, repo, list_):
+        for minute, priority in ((5, "baixa"), (1, "critica"), (9, "media")):
+            closer = handlers.make_close_handler(
+                repo, clock=lambda minute=minute: CLOSED_AT.replace(minute=minute)
+            )
+            closer(close_event(self.IDS[priority]), None)
+
+        closed = list_(list_event({"status": "fechado"}), None)
+        still_open = list_(list_event({"status": "aberto"}), None)
+
+        assert closed["statusCode"] == 200
+        assert self.priorities(closed) == ["media", "baixa", "critica"]
+        assert {i["status"] for i in body_of(closed)["items"]} == {"fechado"}
+        assert self.priorities(still_open) == ["alta"]
+
+    def test_lista_fechados_com_filtro_e_limite(self, seeded, repo, list_):
+        for priority in self.IDS:
+            handlers.make_close_handler(repo, clock=lambda: CLOSED_AT)(
+                close_event(self.IDS[priority]), None
+            )
+        response = list_(list_event({"status": "Fechado", "priority": "alta", "limit": "1"}), None)
+        assert self.priorities(response) == ["alta"]
+
+    @pytest.mark.parametrize("overdue", ["true", "TRUE", " True "])
+    def test_lista_so_vencidos_pelo_relogio(self, seeded, repo, overdue):
+        # Abertos às 9h: crítica vence às 13h e alta às 17h; às 18h as duas estão vencidas.
+        list_ = handlers.make_list_handler(repo, clock=lambda: NOW.replace(hour=18))
+        response = list_(list_event({"overdue": overdue}), None)
+        assert response["statusCode"] == 200
+        assert self.priorities(response) == ["critica", "alta"]
+
+    def test_vencidos_repassa_o_instante_ao_repositorio(self):
+        calls = []
+
+        class SpyRepo:
+            def list_open(self, *, priority=None, limit, due_before=None):
+                calls.append(due_before)
+                return []
+
+        handlers.make_list_handler(SpyRepo(), clock=lambda: NOW)(
+            list_event({"overdue": "true"}), None
+        )
+        assert calls == [NOW]
+
+    def test_overdue_false_equivale_a_omitir(self, seeded, repo):
+        list_ = handlers.make_list_handler(repo, clock=lambda: NOW.replace(hour=18))
+        response = list_(list_event({"overdue": "false"}), None)
+        assert self.priorities(response) == ["critica", "alta", "media", "baixa"]
 
     @pytest.mark.parametrize(
         "params",
         [
-            {"status": "fechado"},
+            {"status": "pendente"},
+            {"overdue": "sim"},
+            {"status": "fechado", "overdue": "true"},
             {"priority": "urgentissima"},
             {"limit": "0"},
             {"limit": "101"},
@@ -406,6 +567,8 @@ class TestListTickets:
         ],
         ids=[
             "status-nao-suportado",
+            "overdue-invalido",
+            "vencidos-entre-fechados",
             "prioridade-desconhecida",
             "limite-zero",
             "limite-acima",
@@ -445,16 +608,19 @@ class TestLambdaEntrypoints:
                     {"AttributeName": "sk", "AttributeType": "S"},
                     {"AttributeName": "gsi1pk", "AttributeType": "S"},
                     {"AttributeName": "gsi1sk", "AttributeType": "S"},
+                    {"AttributeName": "gsi2pk", "AttributeType": "S"},
+                    {"AttributeName": "gsi2sk", "AttributeType": "S"},
                 ],
                 GlobalSecondaryIndexes=[
                     {
-                        "IndexName": "gsi1",
+                        "IndexName": index,
                         "KeySchema": [
-                            {"AttributeName": "gsi1pk", "KeyType": "HASH"},
-                            {"AttributeName": "gsi1sk", "KeyType": "RANGE"},
+                            {"AttributeName": f"{index}pk", "KeyType": "HASH"},
+                            {"AttributeName": f"{index}sk", "KeyType": "RANGE"},
                         ],
                         "Projection": {"ProjectionType": "ALL"},
                     }
+                    for index in ("gsi1", "gsi2")
                 ],
                 BillingMode="PAY_PER_REQUEST",
             )
@@ -492,3 +658,17 @@ class TestLambdaEntrypoints:
 
         assert listed["statusCode"] == 200
         assert [i["priority"] for i in json.loads(listed["body"])["items"]] == ["critica", "baixa"]
+
+    def test_fecha_pelo_dynamodb_e_lista_fechados(self, table_env):
+        ticket_id = json.loads(handlers.create_ticket(post_event(VALID), None)["body"])["id"]
+
+        closed = handlers.close_ticket(close_event(ticket_id, {"resolution": "Ok"}), None)
+
+        assert closed["statusCode"] == 200
+        open_items = json.loads(handlers.list_tickets(list_event(), None)["body"])["items"]
+        closed_items = json.loads(
+            handlers.list_tickets(list_event({"status": "fechado"}), None)["body"]
+        )["items"]
+        assert open_items == []
+        assert [i["id"] for i in closed_items] == [ticket_id]
+        assert closed_items[0]["resolution"] == "Ok"
