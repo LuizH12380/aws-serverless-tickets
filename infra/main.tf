@@ -7,27 +7,34 @@ locals {
       name             = "create-ticket"
       handler          = "tickets.handlers.create_ticket"
       dynamodb_actions = ["dynamodb:PutItem"]
-      dynamodb_index   = null
+      dynamodb_indexes = []
     }
     get = {
       name             = "get-ticket"
       handler          = "tickets.handlers.get_ticket"
       dynamodb_actions = ["dynamodb:GetItem"]
-      dynamodb_index   = null
+      dynamodb_indexes = []
     }
     change_priority = {
       # GetItem lê openedAt/prioridade; UpdateItem condicional grava tudo de uma vez (ADR 0004).
       name             = "change-ticket-priority"
       handler          = "tickets.handlers.change_ticket_priority"
       dynamodb_actions = ["dynamodb:GetItem", "dynamodb:UpdateItem"]
-      dynamodb_index   = null
+      dynamodb_indexes = []
+    }
+    close = {
+      # GetItem lê o status; UpdateItem condicional fecha e troca de índice (ADR 0006).
+      name             = "close-ticket"
+      handler          = "tickets.handlers.close_ticket"
+      dynamodb_actions = ["dynamodb:GetItem", "dynamodb:UpdateItem"]
+      dynamodb_indexes = []
     }
     list = {
-      # Só consulta o índice esparso; não lê nem escreve na tabela base (ADR 0005).
+      # Só consulta os índices esparsos; não lê nem escreve na tabela base (ADRs 0005 e 0006).
       name             = "list-tickets"
       handler          = "tickets.handlers.list_tickets"
       dynamodb_actions = ["dynamodb:Query"]
-      dynamodb_index   = "gsi1"
+      dynamodb_indexes = ["gsi1", "gsi2"]
     }
   }
 }
@@ -60,11 +67,29 @@ resource "aws_dynamodb_table" "tickets" {
     type = "S"
   }
 
+  attribute {
+    name = "gsi2pk"
+    type = "S"
+  }
+
+  attribute {
+    name = "gsi2sk"
+    type = "S"
+  }
+
   # Índice esparso de chamados abertos por prazo, com write sharding (docs/adr/0005).
   global_secondary_index {
     name            = "gsi1"
     hash_key        = "gsi1pk"
     range_key       = "gsi1sk"
+    projection_type = "ALL"
+  }
+
+  # Índice esparso de chamados fechados por data de fechamento (docs/adr/0006).
+  global_secondary_index {
+    name            = "gsi2"
+    hash_key        = "gsi2pk"
+    range_key       = "gsi2sk"
     projection_type = "ALL"
   }
 
@@ -120,11 +145,10 @@ resource "aws_iam_role_policy" "lambda" {
         Sid    = "TicketsTable"
         Effect = "Allow"
         Action = each.value.dynamodb_actions
-        Resource = [
-          each.value.dynamodb_index == null
-          ? aws_dynamodb_table.tickets.arn
-          : "${aws_dynamodb_table.tickets.arn}/index/${each.value.dynamodb_index}"
-        ]
+        Resource = (length(each.value.dynamodb_indexes) == 0
+          ? [aws_dynamodb_table.tickets.arn]
+          : [for index in each.value.dynamodb_indexes : "${aws_dynamodb_table.tickets.arn}/index/${index}"]
+        )
       },
       {
         Sid      = "OwnLogGroup"

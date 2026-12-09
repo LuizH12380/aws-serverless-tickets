@@ -25,6 +25,12 @@ resource "aws_api_gateway_resource" "priority" {
   path_part   = "priority"
 }
 
+resource "aws_api_gateway_resource" "close" {
+  rest_api_id = aws_api_gateway_rest_api.this.id
+  parent_id   = aws_api_gateway_resource.ticket.id
+  path_part   = "close"
+}
+
 locals {
   routes = {
     create = {
@@ -46,6 +52,7 @@ locals {
         "method.request.querystring.status"   = false
         "method.request.querystring.priority" = false
         "method.request.querystring.limit"    = false
+        "method.request.querystring.overdue"  = false
       }
       source_path = "GET/tickets"
     }
@@ -54,6 +61,12 @@ locals {
       method      = "PATCH"
       params      = { "method.request.path.id" = true }
       source_path = "PATCH/tickets/*/priority"
+    }
+    close = {
+      resource_id = aws_api_gateway_resource.close.id
+      method      = "POST"
+      params      = { "method.request.path.id" = true }
+      source_path = "POST/tickets/*/close"
     }
   }
 }
@@ -95,6 +108,7 @@ resource "aws_api_gateway_deployment" "this" {
       aws_api_gateway_resource.tickets.id,
       aws_api_gateway_resource.ticket.id,
       aws_api_gateway_resource.priority.id,
+      aws_api_gateway_resource.close.id,
       [for m in aws_api_gateway_method.this : m.id],
       [for i in aws_api_gateway_integration.this : i.id],
     ]))
